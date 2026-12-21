@@ -1,0 +1,348 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Weight quantization (TANN I03): int8/int4 affine quantization of real f32/f64 weight
+tensors loaded through tigr_modelio's safetensors reader, with per-tensor or per-channel
+(axis 0, row-wise) calibration from the real values, dequantization back to float, and a
+derived QuantEntry/QuantManifest recording scale/zero_point/dtype so a consumer can tell a
+quantized tensor from an FP32 one.
+
+Scope and what this module does NOT do:
+  - Only f32 and f64 source tensors are accepted. Any other dtype is rejected with
+    UNSUPPORTED/dtype.<x>_unverified, the same convention tigr_tensor._dtype.check_dtype and
+    tigr_modelio.safetensors.check_loadable_dtype use for f16/bf16 (contract v1 RESERVED). In
+    practice an f16/bf16 tensor can never reach this module as a TensorDesc, because
+    tigr_modelio.safetensors already refuses to load one (UNSUPPORTED/dtype.f16_unverified /
+    dtype.bf16_unverified); the check here is defense in depth, not the first gate.
+  - The quantized dtypes this module produces (int8_per_tensor, int8_per_channel,
+    int4_per_tensor) are NOT contract v1 DType registry entries (tensor-backend.md section 1:
+    f32, f64, i32, i64, u8, f16, bf16, q8_0, q4_0, q4_k). They are plain packed byte buffers
+    (list[int] of u8 values), never surfaced as a tigr_tensor TensorDesc dtype. A consumer must
+    read the QuantEntry to know how to dequantize; nothing here claims a new wire DType.
+  - This module never claims a quantized tensor is numerically equivalent to its source. Every
+    QuantEntry's claim_status is only set to VERIFIED after the roundtrip error was actually
+    measured on real values (capability.md's declared-vs-verified Claim pattern); there is no
+    path that marks a tensor VERIFIED without measuring it.
+  - sqrt is computed with Newton's method (sqrt_newton) rather than a math module call, because
+    math.log/exp/sin/cos are not available under the DaoMai 0.2.36 interpreter (a recorded
+    project gap) and math.sqrt's availability was not assumed; this avoids depending on it."""
+
+from tensor import TensorError, TensorDesc, to_list_f
+
+
+def _require_float_dtype(dtype: str) -> None:
+    """Accept f32/f64 only; anything else (including RESERVED f16/bf16) is UNSUPPORTED."""
+    if dtype != "f32" and dtype != "f64":
+        raise TensorError("UNSUPPORTED", "dtype." + dtype + "_unverified",
+                           "quantization source must be an f32 or f64 tensor")
+
+
+class QuantRange:
+    """Calibration range [min_v, max_v] of one tensor or one channel."""
+
+    min_v: float
+    max_v: float
+
+    def __init__(self, min_v: float, max_v: float) -> None:
+        self.min_v = min_v
+        self.max_v = max_v
+
+
+def calibrate_range(values: list[float]) -> QuantRange:
+    """Return the real min/max of values. Raises INVALID_INPUT on an empty list."""
+    if len(values) == 0:
+        raise TensorError("INVALID_INPUT", "quant.empty", "cannot calibrate an empty tensor")
+    lo: float = values[0]
+    hi: float = values[0]
+    for v in values:
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
+    return QuantRange(lo, hi)
+
+
+class AffineParams:
+    """scale/zero_point of an asymmetric affine quantizer: real = (code - zero_point) * scale."""
+
+    scale: float
+    zero_point: int
+
+    def __init__(self, scale: float, zero_point: int) -> None:
+        self.scale = scale
+        self.zero_point = zero_point
+
+
+def affine_params(r: QuantRange, levels: int) -> AffineParams:
+    """Map [min_v, max_v] onto codes [0, levels-1]. A degenerate (constant) range
+    uses scale 1.0 and zero_point 0, so quantize/dequantize still round-trip exactly."""
+    span: float = r.max_v - r.min_v
+    if span <= 0.0:
+        return AffineParams(1.0, 0)
+    scale: float = span / float(levels - 1)
+    zp_f: float = -r.min_v / scale
+    zp: int = _round_int(zp_f)
+    if zp < 0:
+        zp = 0
+    if zp > levels - 1:
+        zp = levels - 1
+    return AffineParams(scale, zp)
+
+
+def _round_int(x: float) -> int:
+    """Round half away from zero (int() alone truncates toward zero)."""
+    if x >= 0.0:
+        return int(x + 0.5)
+    return int(x - 0.5)
+
+
+def quantize_values(values: list[float], p: AffineParams, levels: int) -> list[int]:
+    """Quantize to codes in [0, levels-1], rounded and clamped."""
+    out: list[int] = []
+    for v in values:
+        code_f: float = v / p.scale + float(p.zero_point)
+        code: int = _round_int(code_f)
+        if code < 0:
+            code = 0
+        if code > levels - 1:
+            code = levels - 1
+        out.append(code)
+    return out
+
+
+def dequantize_values(codes: list[int], p: AffineParams) -> list[float]:
+    """Dequantize codes back to float: (code - zero_point) * scale."""
+    out: list[float] = []
+    for c in codes:
+        out.append((float(c) - float(p.zero_point)) * p.scale)
+    return out
+
+
+def pack_int4(codes: list[int]) -> list[int]:
+    """Pack 4-bit codes (0..15) two per byte, low nibble first. Odd tail pads the high nibble."""
+    out: list[int] = []
+    n: int = len(codes)
+    i: int = 0
+    while i < n:
+        lo: int = codes[i]
+        hi: int = 0
+        if i + 1 < n:
+            hi = codes[i + 1]
+        out.append(lo | (hi << 4))
+        i += 2
+    return out
+
+
+def unpack_int4(packed: list[int], count: int) -> list[int]:
+    """Inverse of pack_int4, trimmed back to count codes."""
+    out: list[int] = []
+    for b in packed:
+        out.append(b & 15)
+        out.append((b >> 4) & 15)
+    while len(out) > count:
+        out.pop()
+    return out
+
+
+def calibrate_per_channel(values: list[float], rows: int, cols: int, levels: int) -> list[AffineParams]:
+    """One AffineParams per row (axis 0) of a row-major [rows, cols] value list."""
+    out: list[AffineParams] = []
+    for r in range(rows):
+        row: list[float] = []
+        for c in range(cols):
+            row.append(values[r * cols + c])
+        rng: QuantRange = calibrate_range(row)
+        out.append(affine_params(rng, levels))
+    return out
+
+
+def quantize_per_channel(values: list[float], params: list[AffineParams], rows: int, cols: int,
+                         levels: int) -> list[int]:
+    out: list[int] = []
+    for r in range(rows):
+        row: list[float] = []
+        for c in range(cols):
+            row.append(values[r * cols + c])
+        codes: list[int] = quantize_values(row, params[r], levels)
+        for code in codes:
+            out.append(code)
+    return out
+
+
+def dequantize_per_channel(codes: list[int], params: list[AffineParams], rows: int, cols: int) -> list[float]:
+    out: list[float] = []
+    for r in range(rows):
+        row_codes: list[int] = []
+        for c in range(cols):
+            row_codes.append(codes[r * cols + c])
+        vals: list[float] = dequantize_values(row_codes, params[r])
+        for v in vals:
+            out.append(v)
+    return out
+
+
+def sqrt_newton(x: float) -> float:
+    """Newton's-method sqrt for a non-negative x. See the module docstring for why this
+    avoids a math module call."""
+    if x <= 0.0:
+        return 0.0
+    guess: float = x
+    i: int = 0
+    while i < 60:
+        guess = 0.5 * (guess + x / guess)
+        i += 1
+    return guess
+
+
+def max_abs_error(a: list[float], b: list[float]) -> float:
+    """max(|a[i]-b[i]|). Raises INVALID_INPUT if the lists differ in length."""
+    if len(a) != len(b):
+        raise TensorError("INVALID_INPUT", "quant.len_mismatch", "value lists differ in length")
+    m: float = 0.0
+    for i in range(len(a)):
+        d: float = a[i] - b[i]
+        if d < 0.0:
+            d = -d
+        if d > m:
+            m = d
+    return m
+
+
+def rms_error(a: list[float], b: list[float]) -> float:
+    """sqrt(mean((a[i]-b[i])^2)). Raises INVALID_INPUT if the lists differ in length."""
+    if len(a) != len(b):
+        raise TensorError("INVALID_INPUT", "quant.len_mismatch", "value lists differ in length")
+    total: float = 0.0
+    for i in range(len(a)):
+        d: float = a[i] - b[i]
+        total = total + d * d
+    mean: float = total / float(len(a))
+    return sqrt_newton(mean)
+
+
+class QuantEntry:
+    """Derived per-tensor quantization record (not a tann.model.manifest/1 field: a
+    companion artifact for I03). claim_status follows the Claim convention
+    (capability.md): only VERIFIED once the roundtrip error below was actually measured."""
+
+    tensor_name: str
+    orig_dtype: str
+    quant_dtype: str
+    axis: int
+    scale: list[float]
+    zero_point: list[int]
+    elements: int
+    orig_bytes: int
+    quant_bytes: int
+    claim_status: str
+    max_abs_error: float
+    rms_error: float
+
+    def __init__(self, tensor_name: str, orig_dtype: str, quant_dtype: str, axis: int) -> None:
+        self.tensor_name = tensor_name
+        self.orig_dtype = orig_dtype
+        self.quant_dtype = quant_dtype
+        self.axis = axis
+        self.scale = []
+        self.zero_point = []
+        self.elements = 0
+        self.orig_bytes = 0
+        self.quant_bytes = 0
+        self.claim_status = "NOT_PROBED"
+        self.max_abs_error = 0.0
+        self.rms_error = 0.0
+
+
+def entry_to_json(e: QuantEntry) -> str:
+    """Render one QuantEntry as a JSON object (derived manifest line item)."""
+    out: str = "{"
+    out += "\"tensor_name\":\"" + e.tensor_name + "\","
+    out += "\"orig_dtype\":\"" + e.orig_dtype + "\","
+    out += "\"quant_dtype\":\"" + e.quant_dtype + "\","
+    out += "\"axis\":" + str(e.axis) + ","
+    out += "\"scale\":["
+    for i in range(len(e.scale)):
+        if i > 0:
+            out += ","
+        out += str(e.scale[i])
+    out += "],"
+    out += "\"zero_point\":["
+    for i in range(len(e.zero_point)):
+        if i > 0:
+            out += ","
+        out += str(e.zero_point[i])
+    out += "],"
+    out += "\"elements\":" + str(e.elements) + ","
+    out += "\"orig_bytes\":" + str(e.orig_bytes) + ","
+    out += "\"quant_bytes\":" + str(e.quant_bytes) + ","
+    out += "\"claim_status\":\"" + e.claim_status + "\","
+    out += "\"max_abs_error\":" + str(e.max_abs_error) + ","
+    out += "\"rms_error\":" + str(e.rms_error)
+    out += "}"
+    return out
+
+
+def quantize_and_measure_int8_per_tensor(name: str, t: TensorDesc) -> QuantEntry:
+    """FP32/FP64 -> int8 (256 levels), one scale/zero_point for the whole tensor,
+    dequantized back and measured against the real loaded values."""
+    _require_float_dtype(t.dtype)
+    values: list[float] = to_list_f(t)
+    rng: QuantRange = calibrate_range(values)
+    p: AffineParams = affine_params(rng, 256)
+    codes: list[int] = quantize_values(values, p, 256)
+    recon: list[float] = dequantize_values(codes, p)
+    e: QuantEntry = QuantEntry(name, t.dtype, "int8_per_tensor", -1)
+    e.scale.append(p.scale)
+    e.zero_point.append(p.zero_point)
+    e.elements = len(values)
+    e.orig_bytes = t.span_bytes()
+    e.quant_bytes = len(codes)
+    e.max_abs_error = max_abs_error(values, recon)
+    e.rms_error = rms_error(values, recon)
+    e.claim_status = "VERIFIED"
+    return e
+
+
+def quantize_and_measure_int8_per_channel(name: str, t: TensorDesc) -> QuantEntry:
+    """FP32/FP64 -> int8 (256 levels), one scale/zero_point per row (axis 0)."""
+    _require_float_dtype(t.dtype)
+    if len(t.shape) != 2:
+        raise TensorError("UNSUPPORTED", "quant.rank", "per-channel calibration needs a rank-2 tensor")
+    rows: int = t.shape[0]
+    cols: int = t.shape[1]
+    values: list[float] = to_list_f(t)
+    params: list[AffineParams] = calibrate_per_channel(values, rows, cols, 256)
+    codes: list[int] = quantize_per_channel(values, params, rows, cols, 256)
+    recon: list[float] = dequantize_per_channel(codes, params, rows, cols)
+    e: QuantEntry = QuantEntry(name, t.dtype, "int8_per_channel", 0)
+    for p in params:
+        e.scale.append(p.scale)
+        e.zero_point.append(p.zero_point)
+    e.elements = len(values)
+    e.orig_bytes = t.span_bytes()
+    e.quant_bytes = len(codes)
+    e.max_abs_error = max_abs_error(values, recon)
+    e.rms_error = rms_error(values, recon)
+    e.claim_status = "VERIFIED"
+    return e
+
+
+def quantize_and_measure_int4_per_tensor(name: str, t: TensorDesc) -> QuantEntry:
+    """FP32/FP64 -> int4 (16 levels), packed two codes per byte, one scale/zero_point
+    for the whole tensor."""
+    _require_float_dtype(t.dtype)
+    values: list[float] = to_list_f(t)
+    rng: QuantRange = calibrate_range(values)
+    p: AffineParams = affine_params(rng, 16)
+    codes: list[int] = quantize_values(values, p, 16)
+    packed: list[int] = pack_int4(codes)
+    unpacked: list[int] = unpack_int4(packed, len(codes))
+    recon: list[float] = dequantize_values(unpacked, p)
+    e: QuantEntry = QuantEntry(name, t.dtype, "int4_per_tensor", -1)
+    e.scale.append(p.scale)
+    e.zero_point.append(p.zero_point)
+    e.elements = len(values)
+    e.orig_bytes = t.span_bytes()
+    e.quant_bytes = len(packed)
+    e.max_abs_error = max_abs_error(values, recon)
+    e.rms_error = rms_error(values, recon)
+    e.claim_status = "VERIFIED"
+    return e
