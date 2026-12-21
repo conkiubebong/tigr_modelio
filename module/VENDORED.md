@@ -36,11 +36,13 @@ bc866c783438441244287fdf3b1ebb98c1fa2ef0a9e99ba30fd14949d6970bce  tensor/_kernel
 
 ## Not vendored
 
-- **tigr_fs** (v0.2.3). Its disk adapter `tigrfs_windows.tg` is native-only
-  ("`daomai run` cannot call kernel32") and needs `tigr_win32`. File reads here
-  use DaoMai's built-in host module `fs` (`fs.read_bytes`, `fs.exists`), which
-  works under `daomai run` and in native builds. No path-text helper is needed:
-  this module never builds a path; the caller passes one.
+- **tigr_fs**. `tigr_modelio.native_fileio` uses bounded range reads from the
+  native Windows or Linux adapter. The Windows adapter additionally needs
+  `tigr_win32`. The base reader uses DaoMai's built-in `fs` module and applies
+  its cap after reading. See the [tested local revisions](../README.md#tests).
+- **tigr_wire**. `tigr_modelio.verified_manifest` decodes and checks the
+  canonical digest using the sibling wire checkout. The base manifest decoder
+  does not import that checkout.
 - **tigr_json** (v0.4.4). Its value parser keeps the last value of a duplicate
   key (contract: `MALFORMED/json.duplicate_key`) and allows depth 127 (contract:
   32), and it would build a full value tree. `tigr_modelio/_json.tg` is a small

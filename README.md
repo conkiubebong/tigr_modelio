@@ -49,31 +49,33 @@ tensors = verify_and_load(man, data, "job.1")   # caller closes each tensor
 ```
 
 Status: local only, unreleased, `verified_targets: []`. On DaoMai 0.2.36,
-the base suite passed under the strict interpreter and native Windows/Linux
-x64. The verified adapter passed under the interpreter and native Windows/Linux
-x64 with default ownership checking. The native file adapter also passed
-strict native builds on Windows/Linux x64.
+the base suite and verified manifest adapter passed with `--strict` under
+the interpreter and native Windows/Linux x64. The native file adapter also
+passed strict native builds and execution on both hosts.
 
 ## Tests
 
-```
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\make_fixtures.ps1
-daomai run --strict --no-cache --path . --path ../tigr_tensor --path module tests/test_modelio.tg
-daomai build tests/test_modelio.tg --strict --no-cache --path . --path ../tigr_tensor --path module -o out/test_modelio.exe --target windows-x64
-out\test_modelio.exe
-daomai run --no-cache --path . --path ../tigr_tensor --path module --path ../tigr_wire tests/test_verified_manifest.tg
-daomai build tests/test_native_fileio.tg --strict --path . --path ../tigr_tensor --path module --path ../tigr_fs --path ../tigr_win32 --target windows-x64 -o out/test_native_fileio.exe
-out\test_native_fileio.exe
+```powershell
+$runtime = Split-Path (Get-Command daomai).Source
+$base = @('--strict', '--no-cache', '--path', $runtime, '--path', '.', '--path', '../tigr_tensor', '--path', 'module')
+New-Item -ItemType Directory -Path out -Force | Out-Null
+daomai run @base tests/test_modelio.tg
+daomai run @base --path ../tigr_wire tests/test_verified_manifest.tg
+daomai build tests/test_modelio.tg @base --target windows-x64 -o out/test_modelio.exe
+daomai build tests/test_verified_manifest.tg @base --path ../tigr_wire --target windows-x64 -o out/test_verified_manifest.exe
+daomai build tests/test_native_fileio.tg @base --path ../tigr_fs --path ../tigr_win32 --target windows-x64 -o out/test_native_fileio.exe
+./out/test_modelio.exe
+./out/test_verified_manifest.exe
+./out/test_native_fileio.exe
 ```
 
-For Linux x64, build with `--target linux-x64` and run the output on Linux.
+For Linux x64, build with `--target linux-x64`, use output names without the
+`.exe` suffix, and run the binaries from the module root on Linux.
 Use `--features modelio-linux` instead of the `tigr_win32` path for the native
-file adapter. Build the verified manifest test with the same source paths as
-its `daomai run` command. When runtime discovery needs an explicit path, pass
-`--path` with the installed DaoMai directory containing `rt/`.
+file adapter. The native tests were run in Debian WSL. The manifest test checks
+a canonical fixture, accepts whitespace changes, and rejects tampered fields.
 
-Local gates used `tigr_tensor@01f3e3e`, `tigr_wire@81173fd`,
-`tigr_fs@4fe13b9`, and `tigr_win32@90d8acd`. The verified manifest adapter
-requires default ownership checking because strict compilation reports
-ownership diagnostics in `tigr_wire`. See `module/VENDORED.md` for the interpreter lane's bundled
-integrity and tensor sources.
+Local gates used `tigr_tensor@01f3e3e64c05183d729beeefa89dfefe73f54f2a`,
+`tigr_wire@18f19b27b96e8469e40d7ce2b102004f497b1c10`, `tigr_fs@b8597a89aa29c0b1ddeb7b87bdc5dbd9b631f228`,
+and `tigr_win32@90d8acd`. See `module/VENDORED.md` for bundled integrity and
+tensor sources.
