@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Native file reader with a cap on allocations made from file contents."""
+
+#if feature("modelio-linux")
+import tigrfs_linux as disk
+#else
+import tigrfs_windows as disk
+#endif
+
+from tensor import TensorError
+
+
+def read_file_bounded(path: str, max_bytes: int) -> list[int]:
+    """Read a regular file within the given cap, including if it grows during the read."""
+    if max_bytes < 0:
+        raise TensorError("INVALID_INPUT", "file.limit", "file cap must be non-negative")
+    if not disk.is_file(path):
+        raise TensorError("INVALID_INPUT", "file.missing", "path is not a regular file")
+    size: int = disk.file_size(path)
+    if size < 0:
+        raise TensorError("INVALID_INPUT", "file.size", "could not get file size")
+    if size > max_bytes:
+        raise TensorError("OVERFLOW", "file.size", "file exceeds the caller's size cap")
+    data: list[int] = disk.read_range(path, 0, size)
+    if len(data) != size or disk.file_size(path) != size:
+        raise TensorError("INVALID_INPUT", "file.changed", "file changed size while being read")
+    return data

@@ -16,6 +16,8 @@ from .manifest import ModelManifest, check_loadable, verify_weights
 
 def read_file_bounded(path: str, max_bytes: int) -> list[int]:
     """Read a whole file as bytes; raise OVERFLOW/file.size if it is larger than max_bytes."""
+    if max_bytes < 0:
+        raise TensorError("INVALID_INPUT", "file.limit", "file cap must be non-negative")
     if not fs.exists(path):
         raise TensorError("INVALID_INPUT", "file.missing", "file does not exist")
     data: list[int] = fs.read_bytes(path)

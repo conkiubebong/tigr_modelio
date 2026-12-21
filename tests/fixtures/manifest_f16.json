@@ -1,6 +1,6 @@
 {
   "schema": "tann.model.manifest/1",
-  "manifest_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "manifest_digest": "7e77cdd66e531acbc68b9ea199e8477f58bb874d60dd1a9ca14e635b37b958e4",
   "model_id": "fixture.f16",
   "version": "0.1.0",
   "family": "fixture",

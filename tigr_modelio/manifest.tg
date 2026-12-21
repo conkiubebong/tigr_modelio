@@ -269,8 +269,8 @@ def validate_artifact_key(k: ArtifactKey, field: str) -> None:
 def validate_manifest(m: ModelManifest) -> None:
     """Apply the wire.md section 5 rules. Raises TensorError on the first violation.
 
-    manifest_digest is checked for syntax only; recomputing it needs the
-    canonical-JSON encoder (C01), which does not exist yet."""
+    This checks digest syntax. verified_manifest.parse_verified_manifest_json
+    also checks the digest against the complete source object."""
     if m.schema != SCHEMA:
         if m.schema.startswith("tann.model.manifest/"):
             _fail("UNSUPPORTED", "schema.major", "unknown manifest schema major")

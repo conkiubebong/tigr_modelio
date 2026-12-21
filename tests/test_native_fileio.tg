@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+import sys
+from tensor import TensorError
+from tigr_modelio.native_fileio import read_file_bounded
+
+
+def rejects(path: str, cap: int, detail: str) -> bool:
+    try:
+        read_file_bounded(path, cap)
+    except TensorError as e:
+        return e.detail == detail
+    return False
+
+
+def main() -> None:
+    path: str = "tests/fixtures/good.safetensors"
+    got: list[int] = read_file_bounded(path, 292)
+    if len(got) != 292 or not rejects(path, 291, "file.size"):
+        sys.exit(1)
+    if not rejects(path, -1, "file.limit") or not rejects("tests/fixtures", 292, "file.missing"):
+        sys.exit(1)
+    print("native file I/O: exact cap, oversized file, invalid cap and directory PASS")
+
+
+main()

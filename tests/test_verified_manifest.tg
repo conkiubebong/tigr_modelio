@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+import fs
+import sys
+from tensor import TensorError
+from tigr_modelio import ModelManifest
+from tigr_modelio._json import string_to_bytes
+from tigr_modelio.verified_manifest import parse_verified_manifest_json
+
+
+def reject(data: list[int]) -> bool:
+    try:
+        parse_verified_manifest_json(data)
+    except TensorError as e:
+        return e.code == "DIGEST_FAILED" and e.detail == "manifest.digest"
+    return False
+
+
+def main() -> None:
+    path: str = "tests/fixtures/manifest_good.json"
+    original: list[int] = fs.read_bytes(path)
+    m: ModelManifest = parse_verified_manifest_json(original)
+    text: str = fs.read_text(path)
+    tampered: list[int] = string_to_bytes(text.replace("never-run", "changed"))
+    reordered: list[int] = string_to_bytes(" \n" + text + "\n ")
+    same: ModelManifest = parse_verified_manifest_json(reordered)
+    if m.model_id != "fixture.good" or same.manifest_digest != m.manifest_digest or not reject(tampered):
+        sys.exit(1)
+    print("verified manifest: canonical fixture, whitespace and tamper PASS")
+
+
+main()

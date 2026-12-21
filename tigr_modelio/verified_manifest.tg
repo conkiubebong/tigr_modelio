@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Manifest parsing and canonical artifact integrity using tigr_wire."""
+
+from tensor import TensorError
+from tigr_wire.json import JResult, decode_object
+from tigr_wire.digest import DigestResult, canonical_digest_without
+from .manifest import ModelManifest, parse_manifest_json
+
+
+def parse_verified_manifest_json(data: list[int]) -> ModelManifest:
+    """Validate the manifest and verify its canonical digest, including extension fields."""
+    m: ModelManifest = parse_manifest_json(data)
+    octets: list[u8] = []
+    for value in data:
+        if value < 0 or value > 255:
+            raise TensorError("MALFORMED", "json.utf8", "manifest contains a non-byte")
+        octets.append(u8(value))
+    obj: JResult = decode_object(octets)
+    if not obj.err.ok():
+        raise TensorError(obj.err.code, obj.err.detail, "manifest cannot be canonicalized")
+    drop: list[str] = ["manifest_digest"]
+    digest: DigestResult = canonical_digest_without(obj.val, drop)
+    if not digest.err.ok():
+        raise TensorError(digest.err.code, digest.err.detail, "manifest cannot be canonicalized")
+    if digest.hex != m.manifest_digest:
+        raise TensorError("DIGEST_FAILED", "manifest.digest", "manifest does not match its canonical digest")
+    return m

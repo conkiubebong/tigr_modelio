@@ -21,6 +21,23 @@ function New-Safetensors([string]$path, [string]$header, [byte[]]$buffer) {
 function F64Bytes([double[]]$v) { $o = @(); foreach ($x in $v) { $o += [BitConverter]::GetBytes([double]$x) }; return [byte[]]$o }
 function F32Bytes([single[]]$v) { $o = @(); foreach ($x in $v) { $o += [BitConverter]::GetBytes([single]$x) }; return [byte[]]$o }
 
+# Fixture objects contain only ASCII strings, arrays, objects and integers.
+function Format-CanonicalFixture($value) {
+    if ($value -is [pscustomobject]) {
+        [string[]]$keys = @($value.PSObject.Properties.Name)
+        [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $fields = foreach ($key in $keys) {
+            (ConvertTo-Json -InputObject $key -Compress) + ':' + (Format-CanonicalFixture $value.$key)
+        }
+        return '{' + ($fields -join ',') + '}'
+    }
+    if ($value -is [array]) {
+        $items = foreach ($item in $value) { Format-CanonicalFixture $item }
+        return '[' + ($items -join ',') + ']'
+    }
+    return ConvertTo-Json -InputObject $value -Compress
+}
+
 # good.safetensors: f64 "bias" [2], f32 "weight" [2,3], f32 rank-0 "scalar".
 $buf = (F64Bytes @(0.1, -7.75)) + (F32Bytes @(1.0, -2.5, 0.25, 3.0, 100.0, -0.125)) + (F32Bytes @(42.0))
 $hdr = '{"__metadata__":{"format":"pt","note":"tigr_modelio fixture"},' +
@@ -77,6 +94,16 @@ foreach ($name in 'good', 'f16') {
   "x_unknown_open_field": {"url": "https://example.invalid/never-fetched", "command": "never-run"}
 }
 "@
+    $obj = ConvertFrom-Json -InputObject $json
+    $obj.PSObject.Properties.Remove('manifest_digest')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $canonical = [Text.Encoding]::UTF8.GetBytes((Format-CanonicalFixture $obj))
+        $manifestDigest = [BitConverter]::ToString($sha.ComputeHash($canonical)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    $json = $json.Replace($zero, $manifestDigest)
     [IO.File]::WriteAllText((Join-Path $dir "manifest_$name.json"), $json, (New-Object Text.UTF8Encoding($false)))
     "$name.safetensors  bytes=$len  sha256=$digest"
 }
