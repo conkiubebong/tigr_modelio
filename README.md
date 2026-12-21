@@ -1,5 +1,16 @@
 # tigr_modelio
 
+## Package install
+
+```sh
+daomai install tigr_tensor-0.1.0 tigr_sha256-0.4.0 tigr_modelio-0.1.0
+```
+
+Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
+DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+
+Optional adapters use the explicitly documented sibling source checkouts.
+
 Read-only, bounded model file support for the TANN contract v1
 (`TigrAI/contracts/v1/wire.md` section 5):
 
@@ -48,7 +59,7 @@ data: list[int] = fs.read_bytes("model.safetensors")
 tensors = verify_and_load(man, data, "job.1")   # caller closes each tensor
 ```
 
-Status: local only, unreleased, `verified_targets: []`. On DaoMai 0.2.36,
+On DaoMai 0.2.36,
 the base suite and verified manifest adapter passed with `--strict` under
 the interpreter and native Windows/Linux x64. The native file adapter also
 passed strict native builds and execution on both hosts.
