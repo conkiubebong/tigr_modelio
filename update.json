@@ -1,0 +1,8 @@
+﻿{
+  "name": "tigr_modelio",
+  "description": "Read-only bounded safetensors reader and TANN ModelManifest validation.",
+  "domain": "data-formats",
+  "latest": "",
+  "versions": {},
+  "verified_targets": []
+}

@@ -1,0 +1,697 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""ModelManifest (`tann.model.manifest/1`, contract wire.md section 5): types, a
+bounded JSON decoder, validation, and weights verification.
+
+The manifest is declarative only. No field is ever used as a URL, file system
+path, command or code: this module opens no file named by a manifest, and
+unknown fields of open objects are syntax-checked, then dropped uninterpreted.
+The caller supplies the weight bytes; the manifest only says what they must be
+(digest, byte length, storage dtypes, tensor limits)."""
+
+import sha256
+from tensor import TensorError, dtype_status
+from ._json import Cursor, obj_begin, obj_next, arr_begin, arr_next, expect, peek, read_string
+from ._json import read_int, read_uint, read_str_list, skip_value, seen_key
+from .safetensors import Limits, SafetensorsIndex, parse, check_loadable_dtype
+
+SCHEMA: str = "tann.model.manifest/1"
+MAX_MANIFEST_BYTES: int = 1048576
+MAX_FILES: int = 64
+MAX_LIST: int = 4096
+
+
+class ArtifactKey:
+    """docs/01 section 5 key; closed object, all fields required."""
+
+    model_id: str
+    version: str
+    weights_digest: str
+    format: str
+    tokenizer_digest: str
+    config_digest: str
+
+    def __init__(self, model_id: str = "", version: str = "", weights_digest: str = "", format: str = "",
+                 tokenizer_digest: str = "", config_digest: str = "") -> None:
+        self.model_id = model_id
+        self.version = version
+        self.weights_digest = weights_digest
+        self.format = format
+        self.tokenizer_digest = tokenizer_digest
+        self.config_digest = config_digest
+
+
+class ArtifactFile:
+    """One file of the artifact. storage_dtypes may list RESERVED dtypes (records truth, not loadability)."""
+
+    role: str
+    digest: str
+    byte_len: int
+    media_type: str
+    storage_dtypes: list[str]
+
+    def __init__(self, role: str = "", digest: str = "", byte_len: int = -1, media_type: str = "") -> None:
+        self.role = role
+        self.digest = digest
+        self.byte_len = byte_len
+        self.media_type = media_type
+        self.storage_dtypes = []
+
+
+class ModelManifest:
+    """All wire.md ModelManifest fields. Nested objects are flattened into prefixed fields
+    (tokenizer_*, dims_*, limit_*, adapter_*, lineage_*); keys in lists are ArtifactKey.
+
+    resource_estimates and tested_runtimes carry Claims owned by the registry;
+    this module checks that they are bounded arrays of objects and keeps only
+    their element counts."""
+
+    schema: str
+    manifest_digest: str
+    model_id: str
+    version: str
+    family: str
+    architecture: str
+    artifact_key: ArtifactKey
+    format: str
+    files: list[ArtifactFile]
+    tokenizer_digest: str
+    tokenizer_kind: str
+    tokenizer_version: str
+    config_digest: str
+    dims_layers: int
+    dims_hidden: int
+    dims_heads: int
+    dims_kv_heads: int
+    dims_head_dim: int
+    dims_vocab: int
+    dims_max_context: int
+    limit_max_tensors: int
+    limit_max_tensor_bytes: int
+    limit_max_rank: int
+    compute_dtype: str
+    quantization_scheme: str
+    required_ops: list[str]
+    inference_support: str
+    training_support: str
+    has_adapter: bool
+    adapter_base_key: ArtifactKey
+    adapter_rank: int
+    adapter_alpha: int
+    adapter_target_tensors: list[str]
+    lineage_parent_keys: list[ArtifactKey]
+    lineage_teacher_keys: list[ArtifactKey]
+    lineage_derivation: str
+    license_ref: str
+    source_provenance_ref: str
+    evaluation_manifest_id: str
+    approval_status: str
+    resource_estimates_count: int
+    tested_runtimes_count: int
+    origin_id: str
+    mutability: str
+
+    def __init__(self) -> None:
+        self.schema = ""
+        self.manifest_digest = ""
+        self.model_id = ""
+        self.version = ""
+        self.family = ""
+        self.architecture = ""
+        self.artifact_key = ArtifactKey()
+        self.format = ""
+        self.files = []
+        self.tokenizer_digest = ""
+        self.tokenizer_kind = ""
+        self.tokenizer_version = ""
+        self.config_digest = ""
+        self.dims_layers = -1
+        self.dims_hidden = -1
+        self.dims_heads = -1
+        self.dims_kv_heads = -1
+        self.dims_head_dim = -1
+        self.dims_vocab = -1
+        self.dims_max_context = -1
+        self.limit_max_tensors = -1
+        self.limit_max_tensor_bytes = -1
+        self.limit_max_rank = -1
+        self.compute_dtype = ""
+        self.quantization_scheme = ""
+        self.required_ops = []
+        self.inference_support = ""
+        self.training_support = ""
+        self.has_adapter = False
+        self.adapter_base_key = ArtifactKey()
+        self.adapter_rank = -1
+        self.adapter_alpha = -1
+        self.adapter_target_tensors = []
+        self.lineage_parent_keys = []
+        self.lineage_teacher_keys = []
+        self.lineage_derivation = ""
+        self.license_ref = ""
+        self.source_provenance_ref = ""
+        self.evaluation_manifest_id = ""
+        self.approval_status = ""
+        self.resource_estimates_count = -1
+        self.tested_runtimes_count = -1
+        self.origin_id = ""
+        self.mutability = ""
+
+    def limits(self) -> Limits:
+        """Parser Limits from tensor_limits (header cap stays the contract's 100 MiB)."""
+        return Limits(self.limit_max_tensors, self.limit_max_tensor_bytes, self.limit_max_rank)
+
+    def weights_file(self) -> int:
+        """Return the index of the only role=weights file; -1 if none, -2 if several."""
+        found: int = -1
+        for i in range(len(self.files)):
+            if self.files[i].role == "weights":
+                if found >= 0:
+                    return -2
+                found = i
+        return found
+
+
+# ---------------------------------------------------------------- syntax checks
+
+def _fail(code: str, detail: str, msg: str) -> None:
+    raise TensorError(code, detail, msg)
+
+
+def check_digest(value: str, field: str) -> None:
+    """Digest: exactly 64 lowercase hex characters."""
+    ok: bool = len(value) == 64
+    if ok:
+        for ch in value:
+            c: int = ord(ch)
+            if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+                ok = False
+    if not ok:
+        _fail("MALFORMED", "digest." + field, "digest must be 64 lowercase hex characters")
+
+
+def check_id(value: str, field: str) -> None:
+    """Id: 1..128 bytes of [A-Za-z0-9._:-]."""
+    n: int = len(value)
+    ok: bool = n >= 1 and n <= 128
+    if ok:
+        for ch in value:
+            c: int = ord(ch)
+            good: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+            if not good and c != 46 and c != 95 and c != 58 and c != 45:
+                ok = False
+    if not ok:
+        _fail("MALFORMED", "id." + field, "id must be 1..128 bytes of [A-Za-z0-9._:-]")
+
+
+def _is_num(s: str) -> bool:
+    if len(s) == 0:
+        return False
+    if len(s) > 1 and s[0] == "0":
+        return False
+    for ch in s:
+        if ord(ch) < 48 or ord(ch) > 57:
+            return False
+    return True
+
+
+def check_semver(value: str, field: str) -> None:
+    """SemVer: MAJOR.MINOR.PATCH with an optional -prerelease of [0-9A-Za-z.-]."""
+    core: str = value
+    dash: int = value.find("-")
+    ok: bool = len(value) >= 5 and len(value) <= 64
+    if dash >= 0:
+        core = value[0:dash]
+        pre: str = value[dash + 1:len(value)]
+        if len(pre) == 0:
+            ok = False
+        for ch in pre:
+            c: int = ord(ch)
+            if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 45):
+                ok = False
+    parts: list[str] = core.split(".")
+    if len(parts) != 3:
+        ok = False
+    else:
+        for p in parts:
+            if not _is_num(p):
+                ok = False
+    if not ok:
+        _fail("MALFORMED", "semver." + field, "version must be MAJOR.MINOR.PATCH[-pre]")
+
+
+def _one_of(value: str, allowed: list[str], code: str, detail: str) -> None:
+    for a in allowed:
+        if a == value:
+            return
+    _fail(code, detail, "value is not in the closed enum")
+
+
+def _len_le(value: str, n: int, field: str) -> None:
+    if len(value) < 1 or len(value) > n:
+        _fail("MALFORMED", "str." + field, "string length out of range")
+
+
+def _pos(v: int, field: str) -> None:
+    if v < 1:
+        _fail("INVALID_INPUT", "manifest." + field, "value must be >= 1")
+
+
+def validate_artifact_key(k: ArtifactKey, field: str) -> None:
+    """Syntax-check every ArtifactKey field."""
+    check_id(k.model_id, field + ".model_id")
+    check_semver(k.version, field + ".version")
+    check_digest(k.weights_digest, field + ".weights_digest")
+    _len_le(k.format, 64, field + ".format")
+    check_digest(k.tokenizer_digest, field + ".tokenizer_digest")
+    check_digest(k.config_digest, field + ".config_digest")
+
+
+def validate_manifest(m: ModelManifest) -> None:
+    """Apply the wire.md section 5 rules. Raises TensorError on the first violation.
+
+    manifest_digest is checked for syntax only; recomputing it needs the
+    canonical-JSON encoder (C01), which does not exist yet."""
+    if m.schema != SCHEMA:
+        if m.schema.startswith("tann.model.manifest/"):
+            _fail("UNSUPPORTED", "schema.major", "unknown manifest schema major")
+        _fail("MALFORMED", "schema.id", "schema must be tann.model.manifest/1")
+    check_digest(m.manifest_digest, "manifest_digest")
+    check_id(m.model_id, "model_id")
+    check_semver(m.version, "version")
+    _len_le(m.family, 64, "family")
+    _len_le(m.architecture, 64, "architecture")
+    if m.architecture != "decoder_causal_v1":
+        _fail("UNSUPPORTED", "architecture.unknown", "v1 supports decoder_causal_v1 only")
+    validate_artifact_key(m.artifact_key, "artifact_key")
+    # format: closed enum, unknown value -> UNSUPPORTED/format.unknown (common.md section 6 rule 3).
+    if m.format != "safetensors" and m.format != "gguf_allowlisted":
+        _fail("UNSUPPORTED", "format.unknown", "format is not in the v1 allowlist")
+    if len(m.files) < 1 or len(m.files) > MAX_FILES:
+        _fail("MALFORMED", "list.files", "files must have 1..64 entries")
+    for f in m.files:
+        _one_of(f.role, ["weights", "tokenizer", "config", "template"], "MALFORMED", "enum.role")
+        check_digest(f.digest, "files.digest")
+        if f.byte_len < 0:
+            _fail("MALFORMED", "int.range", "byte_len must be >= 0")
+        _len_le(f.media_type, 128, "media_type")
+        if f.role == "weights" and len(f.storage_dtypes) == 0:
+            _fail("MALFORMED", "field.missing", "a weights file must list storage_dtypes")
+        for d in f.storage_dtypes:
+            if dtype_status(d) == "UNKNOWN":
+                _fail("UNSUPPORTED", "dtype.unknown", "storage dtype is not in the v1 registry")
+    if m.weights_file() == -1:
+        _fail("INVALID_INPUT", "manifest.no_weights", "manifest has no weights file")
+    check_digest(m.tokenizer_digest, "tokenizer.digest")
+    _one_of(m.tokenizer_kind, ["bpe", "unigram"], "MALFORMED", "enum.tokenizer_kind")
+    _len_le(m.tokenizer_version, 64, "tokenizer.version")
+    check_digest(m.config_digest, "config_digest")
+    _pos(m.dims_layers, "dims.layers")
+    _pos(m.dims_hidden, "dims.hidden")
+    _pos(m.dims_heads, "dims.heads")
+    _pos(m.dims_kv_heads, "dims.kv_heads")
+    _pos(m.dims_head_dim, "dims.head_dim")
+    _pos(m.dims_vocab, "dims.vocab")
+    _pos(m.dims_max_context, "dims.max_context")
+    _pos(m.limit_max_tensors, "tensor_limits.max_tensors")
+    _pos(m.limit_max_tensor_bytes, "tensor_limits.max_tensor_bytes")
+    if m.limit_max_rank < 0 or m.limit_max_rank > 8:
+        _fail("INVALID_INPUT", "manifest.tensor_limits.max_rank", "max_rank must be in 0..8")
+    # compute_dtype must be ACTIVE (f32/f64); RESERVED -> dtype.<x>_unverified.
+    check_loadable_dtype(m.compute_dtype, False)
+    if m.quantization_scheme != "none":
+        _fail("UNSUPPORTED", "quantization.scheme", "v1 supports quantization scheme none only")
+    for op in m.required_ops:
+        _len_le(op, 128, "required_ops")
+    _one_of(m.inference_support, ["SUPPORTED", "UNSUPPORTED"], "MALFORMED", "enum.inference_support")
+    _one_of(m.training_support, ["SUPPORTED", "UNSUPPORTED"], "MALFORMED", "enum.training_support")
+    if m.has_adapter:
+        validate_artifact_key(m.adapter_base_key, "adapter.base_artifact_key")
+        _pos(m.adapter_rank, "adapter.rank")
+        _pos(m.adapter_alpha, "adapter.alpha")
+    for pk in m.lineage_parent_keys:
+        validate_artifact_key(pk, "lineage.parent_keys")
+    for tk in m.lineage_teacher_keys:
+        validate_artifact_key(tk, "lineage.teacher_keys")
+    _one_of(m.lineage_derivation, ["original", "distilled", "quantized", "adapter", "merged"], "MALFORMED",
+            "enum.derivation")
+    check_id(m.license_ref, "license_ref")
+    check_id(m.source_provenance_ref, "source_provenance_ref")
+    if m.evaluation_manifest_id != "":
+        check_id(m.evaluation_manifest_id, "evaluation_manifest_id")
+    _one_of(m.approval_status, ["imported", "integrity_checked", "reference_tested", "benchmarked", "evaluated",
+                                "approved", "canary", "active", "retired", "quarantined"], "MALFORMED",
+            "enum.approval_status")
+    if m.resource_estimates_count < 0 or m.tested_runtimes_count < 0:
+        _fail("MALFORMED", "field.missing", "resource_estimates and tested_runtimes are required")
+    check_id(m.origin_id, "origin_id")
+    if m.mutability != "immutable":
+        _fail("MALFORMED", "enum.mutability", "mutability must be immutable")
+    # Cross-field consistency between the manifest and its own artifact_key.
+    k: ArtifactKey = m.artifact_key
+    same: bool = k.model_id == m.model_id and k.version == m.version and k.format == m.format
+    same = same and k.config_digest == m.config_digest and k.tokenizer_digest == m.tokenizer_digest
+    w: int = m.weights_file()
+    if w >= 0:
+        same = same and k.weights_digest == m.files[w].digest
+    if not same:
+        _fail("INVALID_INPUT", "manifest.artifact_key", "artifact_key does not match the manifest fields")
+
+
+# ---------------------------------------------------------------- JSON decoding
+
+def _read_key_obj(data: list[int], c: Cursor) -> ArtifactKey:
+    # ArtifactKey is closed: unknown or missing fields are MALFORMED.
+    k: ArtifactKey = ArtifactKey()
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "model_id":
+            k.model_id = read_string(data, c, 128)
+        elif key == "version":
+            k.version = read_string(data, c, 64)
+        elif key == "weights_digest":
+            k.weights_digest = read_string(data, c, 64)
+        elif key == "format":
+            k.format = read_string(data, c, 64)
+        elif key == "tokenizer_digest":
+            k.tokenizer_digest = read_string(data, c, 64)
+        elif key == "config_digest":
+            k.config_digest = read_string(data, c, 64)
+        else:
+            _fail("MALFORMED", "field.unknown", "unknown field in closed ArtifactKey")
+    if len(keys) != 6:
+        _fail("MALFORMED", "field.missing", "ArtifactKey needs all six fields")
+    return k
+
+
+def _read_key_list(data: list[int], c: Cursor) -> list[ArtifactKey]:
+    out: list[ArtifactKey] = []
+    arr_begin(data, c)
+    first: bool = True
+    while arr_next(data, c, first):
+        first = False
+        if len(out) >= MAX_LIST:
+            _fail("OVERFLOW", "list.len", "array has too many elements")
+        out.append(_read_key_obj(data, c))
+    return out
+
+
+def _read_file(data: list[int], c: Cursor) -> ArtifactFile:
+    f: ArtifactFile = ArtifactFile()
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "role":
+            f.role = read_string(data, c, 16)
+        elif key == "digest":
+            f.digest = read_string(data, c, 64)
+        elif key == "byte_len":
+            f.byte_len = read_uint(data, c)
+        elif key == "media_type":
+            f.media_type = read_string(data, c, 128)
+        elif key == "storage_dtypes":
+            f.storage_dtypes = read_str_list(data, c, 16, 16)
+        else:
+            skip_value(data, c)
+    return f
+
+
+def _count_objects(data: list[int], c: Cursor) -> int:
+    # An array of objects whose contents are not decoded here (registry-owned Claims).
+    n: int = 0
+    arr_begin(data, c)
+    first: bool = True
+    while arr_next(data, c, first):
+        first = False
+        if n >= MAX_LIST:
+            _fail("OVERFLOW", "list.len", "array has too many elements")
+        if peek(data, c) != 123:
+            _fail("MALFORMED", "json.type", "expected an object element")
+        skip_value(data, c)
+        n += 1
+    return n
+
+
+def _read_tokenizer(data: list[int], c: Cursor, m: ModelManifest) -> None:
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "digest":
+            m.tokenizer_digest = read_string(data, c, 64)
+        elif key == "kind":
+            m.tokenizer_kind = read_string(data, c, 16)
+        elif key == "version":
+            m.tokenizer_version = read_string(data, c, 64)
+        else:
+            skip_value(data, c)
+
+
+def _read_dims(data: list[int], c: Cursor, m: ModelManifest) -> None:
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "layers":
+            m.dims_layers = read_uint(data, c)
+        elif key == "hidden":
+            m.dims_hidden = read_uint(data, c)
+        elif key == "heads":
+            m.dims_heads = read_uint(data, c)
+        elif key == "kv_heads":
+            m.dims_kv_heads = read_uint(data, c)
+        elif key == "head_dim":
+            m.dims_head_dim = read_uint(data, c)
+        elif key == "vocab":
+            m.dims_vocab = read_uint(data, c)
+        elif key == "max_context":
+            m.dims_max_context = read_uint(data, c)
+        else:
+            skip_value(data, c)
+
+
+def _read_limits(data: list[int], c: Cursor, m: ModelManifest) -> None:
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "max_tensors":
+            m.limit_max_tensors = read_uint(data, c)
+        elif key == "max_tensor_bytes":
+            m.limit_max_tensor_bytes = read_uint(data, c)
+        elif key == "max_rank":
+            m.limit_max_rank = read_uint(data, c)
+        else:
+            skip_value(data, c)
+
+
+def _read_quant(data: list[int], c: Cursor, m: ModelManifest) -> None:
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "scheme":
+            m.quantization_scheme = read_string(data, c, 64)
+        else:
+            skip_value(data, c)
+
+
+def _read_adapter(data: list[int], c: Cursor, m: ModelManifest) -> None:
+    m.has_adapter = True
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "base_artifact_key":
+            m.adapter_base_key = _read_key_obj(data, c)
+        elif key == "rank":
+            m.adapter_rank = read_uint(data, c)
+        elif key == "alpha":
+            m.adapter_alpha = read_uint(data, c)
+        elif key == "target_tensors":
+            m.adapter_target_tensors = read_str_list(data, c, MAX_LIST, 1024)
+        else:
+            skip_value(data, c)
+
+
+def _read_lineage(data: list[int], c: Cursor, m: ModelManifest) -> None:
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "parent_keys":
+            m.lineage_parent_keys = _read_key_list(data, c)
+        elif key == "teacher_keys":
+            m.lineage_teacher_keys = _read_key_list(data, c)
+        elif key == "derivation":
+            m.lineage_derivation = read_string(data, c, 16)
+        else:
+            skip_value(data, c)
+
+
+def parse_manifest_json(data: list[int]) -> ModelManifest:
+    """Decode a UTF-8 JSON ModelManifest (at most 1 MiB), then validate_manifest() it.
+
+    Unknown top-level fields are skipped and never interpreted (open object)."""
+    if len(data) > MAX_MANIFEST_BYTES:
+        _fail("OVERFLOW", "manifest.size", "manifest exceeds 1 MiB")
+    m: ModelManifest = ModelManifest()
+    c: Cursor = Cursor(0, len(data))
+    keys: list[str] = []
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "schema":
+            m.schema = read_string(data, c, 64)
+        elif key == "manifest_digest":
+            m.manifest_digest = read_string(data, c, 64)
+        elif key == "model_id":
+            m.model_id = read_string(data, c, 128)
+        elif key == "version":
+            m.version = read_string(data, c, 64)
+        elif key == "family":
+            m.family = read_string(data, c, 64)
+        elif key == "architecture":
+            m.architecture = read_string(data, c, 64)
+        elif key == "artifact_key":
+            m.artifact_key = _read_key_obj(data, c)
+        elif key == "format":
+            m.format = read_string(data, c, 64)
+        elif key == "files":
+            arr_begin(data, c)
+            ffirst: bool = True
+            while arr_next(data, c, ffirst):
+                ffirst = False
+                if len(m.files) >= MAX_FILES:
+                    _fail("MALFORMED", "list.files", "files must have 1..64 entries")
+                af: ArtifactFile = _read_file(data, c)
+                m.files.append(af)
+        elif key == "tokenizer":
+            _read_tokenizer(data, c, m)
+        elif key == "config_digest":
+            m.config_digest = read_string(data, c, 64)
+        elif key == "dims":
+            _read_dims(data, c, m)
+        elif key == "tensor_limits":
+            _read_limits(data, c, m)
+        elif key == "compute_dtype":
+            m.compute_dtype = read_string(data, c, 16)
+        elif key == "quantization":
+            _read_quant(data, c, m)
+        elif key == "required_ops":
+            m.required_ops = read_str_list(data, c, MAX_LIST, 128)
+        elif key == "inference_support":
+            m.inference_support = read_string(data, c, 16)
+        elif key == "training_support":
+            m.training_support = read_string(data, c, 16)
+        elif key == "adapter":
+            _read_adapter(data, c, m)
+        elif key == "lineage":
+            _read_lineage(data, c, m)
+        elif key == "license_ref":
+            m.license_ref = read_string(data, c, 128)
+        elif key == "source_provenance_ref":
+            m.source_provenance_ref = read_string(data, c, 128)
+        elif key == "evaluation_manifest_id":
+            m.evaluation_manifest_id = read_string(data, c, 128)
+        elif key == "approval_status":
+            m.approval_status = read_string(data, c, 32)
+        elif key == "resource_estimates":
+            m.resource_estimates_count = _count_objects(data, c)
+        elif key == "tested_runtimes":
+            m.tested_runtimes_count = _count_objects(data, c)
+        elif key == "origin_id":
+            m.origin_id = read_string(data, c, 128)
+        elif key == "mutability":
+            m.mutability = read_string(data, c, 16)
+        else:
+            skip_value(data, c)
+    if peek(data, c) != -1:
+        _fail("MALFORMED", "json.trailing", "bytes after the manifest object")
+    validate_manifest(m)
+    return m
+
+
+# ---------------------------------------------------------------- verification
+
+def check_loadable(m: ModelManifest) -> None:
+    """MODEL_PREPARE loadability rule: every weights storage dtype must be ACTIVE.
+
+    v1 defines no convert.* features, so f16/bf16 fail UNSUPPORTED/dtype.<x>_unverified (Q5).
+    gguf_allowlisted is a valid manifest format but this module has no GGUF reader."""
+    if m.format == "gguf_allowlisted":
+        _fail("UNSUPPORTED", "format.gguf_not_implemented", "tigr_modelio has no GGUF reader yet")
+    for f in m.files:
+        if f.role == "weights":
+            for d in f.storage_dtypes:
+                check_loadable_dtype(d, False)
+
+
+def verify_weights(m: ModelManifest, data: list[int]) -> SafetensorsIndex:
+    """Verify weight bytes against the manifest before trusting any of them.
+
+    Order: byte_len, then SHA-256 digest (DIGEST_FAILED/weights.byte_len,
+    DIGEST_FAILED/weights), then the safetensors header under the manifest's
+    tensor_limits, then that every dtype in the file is declared in
+    storage_dtypes (INVALID_INPUT/manifest.storage_dtypes). Returns the index.
+    Loadability is a separate step (check_loadable / load_all)."""
+    w: int = m.weights_file()
+    if w < 0:
+        _fail("INVALID_INPUT", "manifest.weights_file", "manifest must have exactly one weights file")
+    if m.format != "safetensors":
+        _fail("UNSUPPORTED", "format.gguf_not_implemented", "tigr_modelio has no GGUF reader yet")
+    f: ArtifactFile = m.files[w]
+    if len(data) != f.byte_len:
+        _fail("DIGEST_FAILED", "weights.byte_len", "weights length differs from the manifest")
+    got: str = sha256.sha256_hex(data)
+    if got != f.digest:
+        _fail("DIGEST_FAILED", "weights", "weights digest differs from the manifest")
+    lim: Limits = m.limits()
+    idx: SafetensorsIndex = parse(data, lim)
+    present: list[str] = idx.dtype_set()
+    for d in present:
+        declared: bool = False
+        for s in f.storage_dtypes:
+            if s == d:
+                declared = True
+        if not declared:
+            _fail("INVALID_INPUT", "manifest.storage_dtypes", "file holds a dtype the manifest does not declare")
+    return idx

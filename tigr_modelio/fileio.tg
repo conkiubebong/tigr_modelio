@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""File entry points. The path always comes from the caller, never from a manifest
+or from file contents.
+
+Reads use DaoMai's built-in host module `fs` (`fs.read_bytes`), which works
+under `daomai run` and in native builds. tigr_fs's own disk adapter is
+native-only ("daomai run cannot call kernel32"), see VENDORED.md.
+Gap: the built-in `fs` has no stat call, so the size cap is enforced right
+after the read rather than before it."""
+
+import fs
+from tensor import TensorError, TensorDesc
+from .safetensors import SafetensorsIndex, load_all
+from .manifest import ModelManifest, check_loadable, verify_weights
+
+
+def read_file_bounded(path: str, max_bytes: int) -> list[int]:
+    """Read a whole file as bytes; raise OVERFLOW/file.size if it is larger than max_bytes."""
+    if not fs.exists(path):
+        raise TensorError("INVALID_INPUT", "file.missing", "file does not exist")
+    data: list[int] = fs.read_bytes(path)
+    if len(data) > max_bytes:
+        raise TensorError("OVERFLOW", "file.size", "file exceeds the caller's size cap")
+    return data
+
+
+def verify_and_load(m: ModelManifest, data: list[int], owner_id: str) -> list[TensorDesc]:
+    """check_loadable, verify_weights (length, digest, header, dtypes), then load_all.
+
+    Nothing is allocated for tensors until every check has passed. The caller
+    owns and must close() every returned tensor."""
+    check_loadable(m)
+    idx: SafetensorsIndex = verify_weights(m, data)
+    return load_all(data, idx, owner_id)

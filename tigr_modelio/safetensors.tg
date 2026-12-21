@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Read-only, bounded safetensors reader (contract wire.md section 5, format allowlist).
+
+File layout (huggingface/safetensors README, "Format"):
+  bytes 0..7      N, unsigned little-endian 64-bit header length
+  bytes 8..8+N    UTF-8 JSON header, starting with '{', optionally right-padded
+                  with spaces (0x20)
+  rest            the byte buffer; every tensor's data_offsets [BEGIN, END) are
+                  relative to its start, little-endian, C (row-major) order.
+The header maps tensor names to {"dtype", "shape", "data_offsets"}; the
+optional "__metadata__" key holds a string-to-string map (kept as opaque
+strings, never interpreted).
+
+Bounds, checked before anything is allocated from a size the file claims:
+header length <= max_header_bytes (default and hard cap 100 MiB), tensor count
+<= max_tensors, rank <= max_rank (<= 8), each tensor <= max_tensor_bytes.
+Offsets must be ordered, non-overlapping, element-aligned, and must cover the
+byte buffer exactly (no holes, no trailing bytes), as the format requires.
+
+Nothing in the file is ever executed or used as a path, URL or command."""
+
+import mem
+from tensor import TensorError, TensorDesc, dtype_status, dtype_bytes, tensor_empty
+from ._json import Cursor, obj_begin, obj_next, arr_begin, arr_next, expect, peek, read_string
+from ._json import read_uint, read_uint_list_into, seen_key
+
+HARD_MAX_HEADER_BYTES: int = 104857600
+DEFAULT_MAX_TENSORS: int = 65536
+DEFAULT_MAX_TENSOR_BYTES: int = 4294967296
+MAX_NAME_BYTES: int = 1024
+MAX_METADATA_ENTRIES: int = 4096
+MAX_METADATA_VALUE_BYTES: int = 1048576
+MAX_SAFE_INT: int = 9007199254740991
+
+
+class Limits:
+    """Parser bounds. Defaults are the contract caps; a manifest's tensor_limits narrows them."""
+
+    max_header_bytes: int
+    max_tensors: int
+    max_tensor_bytes: int
+    max_rank: int
+
+    def __init__(self, max_tensors: int = 65536, max_tensor_bytes: int = 4294967296,
+                 max_rank: int = 8, max_header_bytes: int = 104857600) -> None:
+        if max_header_bytes < 2 or max_header_bytes > HARD_MAX_HEADER_BYTES:
+            raise TensorError("INVALID_INPUT", "limits.header", "max_header_bytes must be in 2..100 MiB")
+        if max_rank < 0 or max_rank > 8:
+            raise TensorError("INVALID_INPUT", "limits.rank", "max_rank must be in 0..8")
+        if max_tensors < 1 or max_tensor_bytes < 1:
+            raise TensorError("INVALID_INPUT", "limits.range", "limits must be >= 1")
+        self.max_header_bytes = max_header_bytes
+        self.max_tensors = max_tensors
+        self.max_tensor_bytes = max_tensor_bytes
+        self.max_rank = max_rank
+
+
+def map_dtype(name: str) -> str:
+    """Map a safetensors dtype name to the contract DType (F32->f32 ... BF16->bf16).
+
+    Any other name (BOOL, I8, I16, U16, U32, U64, F8_*, ...) raises UNSUPPORTED/dtype.unknown."""
+    if name == "F32":
+        return "f32"
+    if name == "F64":
+        return "f64"
+    if name == "I32":
+        return "i32"
+    if name == "I64":
+        return "i64"
+    if name == "U8":
+        return "u8"
+    if name == "F16":
+        return "f16"
+    if name == "BF16":
+        return "bf16"
+    raise TensorError("UNSUPPORTED", "dtype.unknown", "safetensors dtype is not in the v1 allowlist")
+
+
+class SafetensorsIndex:
+    """Parsed header: one entry per tensor, kept as parallel lists in file order.
+
+    shapes are flattened: tensor i has ranks[i] dims starting at shape_start[i].
+    begins/ends are relative to the byte buffer; data_start is the absolute
+    file offset of the byte buffer (8 + N); file_len is the total file length."""
+
+    names: list[str]
+    dtypes: list[str]
+    ranks: list[int]
+    shape_start: list[int]
+    dims: list[int]
+    begins: list[int]
+    ends: list[int]
+    meta_keys: list[str]
+    meta_values: list[str]
+    header_len: int
+    data_start: int
+    file_len: int
+
+    def __init__(self) -> None:
+        self.names = []
+        self.dtypes = []
+        self.ranks = []
+        self.shape_start = []
+        self.dims = []
+        self.begins = []
+        self.ends = []
+        self.meta_keys = []
+        self.meta_values = []
+        self.header_len = 0
+        self.data_start = 0
+        self.file_len = 0
+
+    def count(self) -> int:
+        """Return the number of tensors."""
+        return len(self.names)
+
+    def find(self, name: str) -> int:
+        """Return the index of a tensor by name, or -1."""
+        for i in range(len(self.names)):
+            if self.names[i] == name:
+                return i
+        return -1
+
+    def shape_of(self, i: int) -> list[int]:
+        """Return a copy of tensor i's shape."""
+        out: list[int] = []
+        s: int = self.shape_start[i]
+        for k in range(self.ranks[i]):
+            out.append(self.dims[s + k])
+        return out
+
+    def byte_len_of(self, i: int) -> int:
+        """Return END - BEGIN of tensor i."""
+        return self.ends[i] - self.begins[i]
+
+    def dtype_set(self) -> list[str]:
+        """Return the distinct contract dtypes present, in first-seen order."""
+        out: list[str] = []
+        for d in self.dtypes:
+            found: bool = False
+            for o in out:
+                if o == d:
+                    found = True
+            if not found:
+                out.append(d)
+        return out
+
+    def metadata(self, key: str) -> str:
+        """Return a __metadata__ value (opaque text) or "" if absent."""
+        for i in range(len(self.meta_keys)):
+            if self.meta_keys[i] == key:
+                return self.meta_values[i]
+        return ""
+
+
+def _mul(a: int, b: int) -> int:
+    if a != 0 and b > MAX_SAFE_INT // a:
+        raise TensorError("OVERFLOW", "tensor.byte_len", "tensor size exceeds 2^53-1")
+    return a * b
+
+
+def read_header_len(data: list[int], limits: Limits) -> int:
+    """Decode N from the first 8 bytes, bounded by limits.max_header_bytes.
+
+    The high bytes are checked before any shift, so a hostile u64 can never
+    overflow or drive an allocation."""
+    if len(data) < 8:
+        raise TensorError("MALFORMED", "safetensors.truncated", "file shorter than the 8-byte header length")
+    for i in range(4, 8):
+        if data[i] != 0:
+            raise TensorError("OVERFLOW", "safetensors.header_len", "header length exceeds the limit")
+    n: int = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24)
+    if n > limits.max_header_bytes:
+        raise TensorError("OVERFLOW", "safetensors.header_len", "header length exceeds the limit")
+    if n < 2:
+        raise TensorError("MALFORMED", "safetensors.header_len", "header too short to hold a JSON object")
+    return n
+
+
+def _read_entry(data: list[int], c: Cursor, idx: SafetensorsIndex, name: str, limits: Limits) -> None:
+    keys: list[str] = []
+    dtype: str = ""
+    shape: list[int] = []
+    offs: list[int] = []
+    have_shape: bool = False
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        key: str = read_string(data, c, 64)
+        seen_key(keys, key)
+        expect(data, c, 58)
+        if key == "dtype":
+            dtype = map_dtype(read_string(data, c, 16))
+        elif key == "shape":
+            read_uint_list_into(data, c, limits.max_rank, shape)
+            have_shape = True
+        elif key == "data_offsets":
+            read_uint_list_into(data, c, 2, offs)
+        else:
+            raise TensorError("MALFORMED", "safetensors.field", "unknown field in a tensor entry")
+    if dtype == "" or not have_shape or len(offs) != 2:
+        raise TensorError("MALFORMED", "field.missing", "tensor entry needs dtype, shape and data_offsets[2]")
+    begin: int = offs[0]
+    end: int = offs[1]
+    if end < begin:
+        raise TensorError("MALFORMED", "safetensors.offsets", "data_offsets END < BEGIN")
+    elem: int = dtype_bytes(dtype)
+    nbytes: int = elem
+    for d in shape:
+        nbytes = _mul(nbytes, d)
+    if nbytes > limits.max_tensor_bytes:
+        raise TensorError("OVERFLOW", "tensor.byte_len", "tensor exceeds max_tensor_bytes")
+    if end - begin != nbytes:
+        raise TensorError("MALFORMED", "safetensors.offsets", "data_offsets length does not match dtype and shape")
+    if begin % elem != 0:
+        raise TensorError("MALFORMED", "safetensors.align", "tensor data is not aligned to its element size")
+    idx.names.append(name)
+    idx.dtypes.append(dtype)
+    idx.ranks.append(len(shape))
+    idx.shape_start.append(len(idx.dims))
+    for d in shape:
+        idx.dims.append(d)
+    idx.begins.append(begin)
+    idx.ends.append(end)
+
+
+def _read_metadata(data: list[int], c: Cursor, idx: SafetensorsIndex) -> None:
+    obj_begin(data, c)
+    first: bool = True
+    while obj_next(data, c, first):
+        first = False
+        if len(idx.meta_keys) >= MAX_METADATA_ENTRIES:
+            raise TensorError("OVERFLOW", "safetensors.metadata", "too many __metadata__ entries")
+        key: str = read_string(data, c, MAX_NAME_BYTES)
+        for k in idx.meta_keys:
+            if k == key:
+                raise TensorError("MALFORMED", "json.duplicate_key", "duplicate key in __metadata__")
+        expect(data, c, 58)
+        if peek(data, c) != 34:
+            raise TensorError("MALFORMED", "safetensors.metadata", "__metadata__ values must be strings")
+        idx.meta_keys.append(key)
+        idx.meta_values.append(read_string(data, c, MAX_METADATA_VALUE_BYTES))
+
+
+def _check_coverage(idx: SafetensorsIndex, buffer_len: int) -> None:
+    # Order tensors by BEGIN (insertion sort on an index list; ties keep file
+    # order) and require [0, buffer_len) to be covered with no gap or overlap.
+    order: list[int] = []
+    for i in range(len(idx.names)):
+        order.append(i)
+    for i in range(1, len(order)):
+        j: int = i
+        while j > 0 and (idx.begins[order[j - 1]] > idx.begins[order[j]] or
+                         (idx.begins[order[j - 1]] == idx.begins[order[j]] and
+                          idx.ends[order[j - 1]] > idx.ends[order[j]])):
+            tmp: int = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = tmp
+            j -= 1
+    cursor: int = 0
+    for k in order:
+        b: int = idx.begins[k]
+        e: int = idx.ends[k]
+        if b < cursor:
+            raise TensorError("MALFORMED", "safetensors.overlap", "tensor data ranges overlap")
+        if b > cursor:
+            raise TensorError("MALFORMED", "safetensors.hole", "byte buffer has an unindexed hole")
+        cursor = e
+    if cursor > buffer_len:
+        raise TensorError("MALFORMED", "safetensors.truncated", "tensor data runs past the end of the file")
+    if cursor < buffer_len:
+        raise TensorError("MALFORMED", "safetensors.trailing_bytes", "byte buffer has unindexed trailing bytes")
+
+
+def parse_header(prefix: list[int], file_len: int, limits: Limits) -> SafetensorsIndex:
+    """Parse and validate the header from the first 8+N bytes of a file of file_len bytes.
+
+    prefix may be the whole file or only its first 8+N bytes, so a large file
+    can be indexed without reading its tensor data. Raises TensorError."""
+    if file_len < len(prefix):
+        raise TensorError("INVALID_INPUT", "safetensors.file_len", "file_len is smaller than the bytes given")
+    n: int = read_header_len(prefix, limits)
+    if 8 + n > len(prefix) or 8 + n > file_len:
+        raise TensorError("MALFORMED", "safetensors.truncated", "file ends inside the header")
+    if prefix[8] != 123:
+        raise TensorError("MALFORMED", "safetensors.header", "header must begin with '{'")
+    idx: SafetensorsIndex = SafetensorsIndex()
+    idx.header_len = n
+    idx.data_start = 8 + n
+    idx.file_len = file_len
+    c: Cursor = Cursor(8, 8 + n)
+    keys: list[str] = []
+    obj_begin(prefix, c)
+    first: bool = True
+    while obj_next(prefix, c, first):
+        first = False
+        name: str = read_string(prefix, c, MAX_NAME_BYTES)
+        seen_key(keys, name)
+        expect(prefix, c, 58)
+        if name == "__metadata__":
+            _read_metadata(prefix, c, idx)
+        else:
+            if len(idx.names) >= limits.max_tensors:
+                raise TensorError("OVERFLOW", "safetensors.tensor_count", "tensor count exceeds max_tensors")
+            _read_entry(prefix, c, idx, name, limits)
+    # Only 0x20 padding may follow the JSON object inside the N header bytes.
+    while c.pos < c.end:
+        if prefix[c.pos] != 32:
+            raise TensorError("MALFORMED", "safetensors.header", "non-space bytes after the header JSON")
+        c.pos += 1
+    _check_coverage(idx, file_len - idx.data_start)
+    return idx
+
+
+def parse(data: list[int], limits: Limits) -> SafetensorsIndex:
+    """parse_header over a complete in-memory file."""
+    return parse_header(data, len(data), limits)
+
+
+def check_loadable_dtype(dtype: str, allow_unverified: bool) -> None:
+    """Accept ACTIVE dtypes (f32, f64). RESERVED f16/bf16 raise UNSUPPORTED/dtype.<x>_unverified
+    (contract Q5: registrable, not loadable in 1.0.0). ACTIVE-UNVERIFIED i32/i64/u8 raise
+    CAPABILITY_UNVERIFIED/dtype.active_unverified unless allow_unverified is set."""
+    status: str = dtype_status(dtype)
+    if status == "ACTIVE":
+        return
+    if status == "ACTIVE-UNVERIFIED":
+        if allow_unverified:
+            return
+        raise TensorError("CAPABILITY_UNVERIFIED", "dtype.active_unverified", "dtype has no verified claim")
+    if status == "RESERVED":
+        raise TensorError("UNSUPPORTED", "dtype." + dtype + "_unverified", "dtype is reserved in contract v1")
+    raise TensorError("UNSUPPORTED", "dtype.unknown", "dtype is not in the v1 registry")
+
+
+def _check_tensor_loadable(idx: SafetensorsIndex, i: int, allow_unverified: bool) -> None:
+    check_loadable_dtype(idx.dtypes[i], allow_unverified)
+    s: int = idx.shape_start[i]
+    for k in range(idx.ranks[i]):
+        if idx.dims[s + k] == 0:
+            raise TensorError("UNSUPPORTED", "shape.zero_dim", "empty tensors cannot be loaded (v1 dims >= 1)")
+
+
+def load_tensor(data: list[int], idx: SafetensorsIndex, i: int, owner_id: str,
+                allow_unverified: bool = False) -> TensorDesc:
+    """Copy tensor i of a complete in-memory file into a new owner TensorDesc (row-major).
+
+    The caller owns the returned tensor and must close() it. Bytes are copied
+    verbatim (little-endian file order = host order on every v1 target)."""
+    if i < 0 or i >= len(idx.names):
+        raise TensorError("INVALID_INPUT", "index.range", "tensor index out of range")
+    if len(data) != idx.file_len:
+        raise TensorError("INVALID_INPUT", "safetensors.index_mismatch", "data length differs from the parsed file")
+    _check_tensor_loadable(idx, i, allow_unverified)
+    t: TensorDesc = tensor_empty(idx.dtypes[i], idx.shape_of(i), owner_id)
+    base: int = t.base()
+    src: int = idx.data_start + idx.begins[i]
+    n: int = idx.ends[i] - idx.begins[i]
+    words: int = n // 8
+    for w in range(words):
+        p: int = src + w * 8
+        lo: int = data[p] | (data[p + 1] << 8) | (data[p + 2] << 16) | (data[p + 3] << 24)
+        hi: int = data[p + 4] | (data[p + 5] << 8) | (data[p + 6] << 16) | (data[p + 7] << 24)
+        mem.write_u32(base + w * 8, lo)
+        mem.write_u32(base + w * 8 + 4, hi)
+    k: int = words * 8
+    while k < n:
+        mem.write_u8(base + k, data[src + k])
+        k += 1
+    return t
+
+
+def load_all(data: list[int], idx: SafetensorsIndex, owner_id: str,
+             allow_unverified: bool = False) -> list[TensorDesc]:
+    """Load every tensor in file order. All tensors are checked first, so a
+    rejected dtype or shape fails before any buffer is allocated."""
+    for i in range(len(idx.names)):
+        _check_tensor_loadable(idx, i, allow_unverified)
+    out: list[TensorDesc] = []
+    for i in range(len(idx.names)):
+        out.append(load_tensor(data, idx, i, owner_id, allow_unverified))
+    return out

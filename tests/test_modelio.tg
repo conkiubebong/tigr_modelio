@@ -1,0 +1,504 @@
+# tigr_modelio tests. Fixtures come from tests/make_fixtures.ps1 (an encoder
+# independent of this module). Run from the repository root:
+#   daomai run tests/test_modelio.tg
+import mem
+import sys
+import fs
+import sha256
+from tensor import TensorError, TensorDesc, get_f, get_i, live_tensor_count, live_buffer_count
+from tigr_modelio import Limits, SafetensorsIndex, parse, parse_header, load_all, load_tensor
+from tigr_modelio import ModelManifest, parse_manifest_json, check_loadable, verify_weights
+from tigr_modelio import read_file_bounded, verify_and_load
+from tigr_modelio._json import string_to_bytes
+
+GOOD: str = "tests/fixtures/good.safetensors"
+F16: str = "tests/fixtures/f16.safetensors"
+MAN_GOOD: str = "tests/fixtures/manifest_good.json"
+MAN_F16: str = "tests/fixtures/manifest_f16.json"
+
+passed: list[int] = [0]
+failed: list[int] = [0]
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        passed[0] = passed[0] + 1
+    else:
+        failed[0] = failed[0] + 1
+        print("FAIL", name)
+
+
+def check_err(name: str, e: TensorError, code: str, detail: str) -> None:
+    ok: bool = e.code == code and e.detail == detail
+    if not ok:
+        print("  got", e.code, e.detail)
+    check(name, ok)
+
+
+def no_error(name: str) -> None:
+    check(name + " (expected an error, none raised)", False)
+
+
+def ints_eq(a: list[int], b: list[int]) -> bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if a[i] != b[i]:
+            return False
+    return True
+
+
+def bytes_to_str(data: list[int]) -> str:
+    # Fixture manifests are ASCII.
+    out: str = ""
+    for b in data:
+        out = out + chr(b)
+    return out
+
+
+def make_st(header: str, buf: list[int]) -> list[int]:
+    """Build a safetensors file in memory (test-only writer)."""
+    hb: list[int] = string_to_bytes(header)
+    n: int = len(hb)
+    out: list[int] = []
+    for i in range(8):
+        out.append((n >> (8 * i)) & 255)
+    for b in hb:
+        out.append(b)
+    for b in buf:
+        out.append(b)
+    return out
+
+
+def f32_le(v: float) -> list[int]:
+    blk: int = mem.alloc(4)
+    mem.write_f32(blk, v)
+    out: list[int] = []
+    for i in range(4):
+        out.append(mem.read_u8(blk + i))
+    mem.free(blk)
+    return out
+
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(0)
+    return out
+
+
+def expect_parse_err(name: str, data: list[int], code: str, detail: str) -> None:
+    try:
+        parse(data, Limits())
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+# ------------------------------------------------------------------ safetensors
+
+def test_parse_good() -> None:
+    data: list[int] = fs.read_bytes(GOOD)
+    check("good file length", len(data) == 292)
+    idx: SafetensorsIndex = parse(data, Limits())
+    check("tensor count", idx.count() == 3)
+    check("header_len", idx.header_len == 240)
+    check("data_start", idx.data_start == 248)
+    b: int = idx.find("bias")
+    w: int = idx.find("weight")
+    s: int = idx.find("scalar")
+    check("names found", b >= 0 and w >= 0 and s >= 0)
+    check("bias dtype f64", idx.dtypes[b] == "f64")
+    check("weight dtype f32", idx.dtypes[w] == "f32")
+    check("weight shape", ints_eq(idx.shape_of(w), [2, 3]))
+    check("scalar rank 0", idx.ranks[s] == 0)
+    check("weight offsets", idx.begins[w] == 16 and idx.ends[w] == 40)
+    check("metadata format", idx.metadata("format") == "pt")
+    check("metadata note", idx.metadata("note") == "tigr_modelio fixture")
+    check("metadata absent", idx.metadata("nope") == "")
+    check("missing tensor", idx.find("nope") == -1)
+
+
+def test_load_good() -> None:
+    data: list[int] = fs.read_bytes(GOOD)
+    idx: SafetensorsIndex = parse(data, Limits())
+    t0: int = live_tensor_count()
+    b0: int = live_buffer_count()
+    ts: list[TensorDesc] = load_all(data, idx, "job.f04")
+    check("3 tensors loaded", len(ts) == 3)
+    check("3 live tensors", live_tensor_count() == t0 + 3)
+    bias: TensorDesc = ts[idx.find("bias")]
+    check("bias schema", bias.schema == "tann.tensor.desc/1")
+    check("bias dtype", bias.dtype == "f64")
+    check("bias shape", ints_eq(bias.shape, [2]))
+    check("bias 0.1 exact f64", get_f(bias, [0]) == 0.1)
+    check("bias -7.75", get_f(bias, [1]) == -7.75)
+    wt: TensorDesc = ts[idx.find("weight")]
+    check("weight layout", wt.layout == "row_major" and wt.access == "owner")
+    check("weight strides", ints_eq(wt.strides, [3, 1]))
+    check("weight [0,0]", get_f(wt, [0, 0]) == 1.0)
+    check("weight [0,1]", get_f(wt, [0, 1]) == -2.5)
+    check("weight [0,2]", get_f(wt, [0, 2]) == 0.25)
+    check("weight [1,0]", get_f(wt, [1, 0]) == 3.0)
+    check("weight [1,1]", get_f(wt, [1, 1]) == 100.0)
+    check("weight [1,2]", get_f(wt, [1, 2]) == -0.125)
+    bd = wt.buffer()
+    check("buffer schema", bd.schema == "tann.buffer.desc/1")
+    check("buffer byte_len 24", bd.byte_len == 24)
+    check("buffer alignment 64", bd.alignment == 64 and bd.base_alignment_ok())
+    check("buffer owner", bd.owner_id == "job.f04")
+    check("buffer OPEN", bd.state == "OPEN")
+    sc: TensorDesc = ts[idx.find("scalar")]
+    check("scalar rank 0", sc.rank() == 0 and sc.elements() == 1)
+    check("scalar 42", get_f(sc, []) == 42.0)
+    for t in ts:
+        t.close()
+    check("tensors released", live_tensor_count() == t0)
+    check("buffers released", live_buffer_count() == b0)
+    check("buffer snapshot now CLOSED", not bd.is_open())
+
+
+def test_corrupted_and_truncated() -> None:
+    data: list[int] = fs.read_bytes(GOOD)
+    # Truncated inside the byte buffer: the header still parses, coverage fails.
+    cut: list[int] = data[0:len(data) - 4]
+    expect_parse_err("truncated buffer", cut, "MALFORMED", "safetensors.truncated")
+    head: list[int] = data[0:100]
+    expect_parse_err("truncated header", head, "MALFORMED", "safetensors.truncated")
+    tiny: list[int] = data[0:5]
+    expect_parse_err("truncated length field", tiny, "MALFORMED", "safetensors.truncated")
+    # Extra trailing bytes are an unindexed hole at the end.
+    longer: list[int] = data[0:len(data)]
+    longer.append(0)
+    expect_parse_err("trailing bytes", longer, "MALFORMED", "safetensors.trailing_bytes")
+    # Corrupt the first header byte: '{' becomes '['.
+    badh: list[int] = data[0:len(data)]
+    badh[8] = 91
+    expect_parse_err("header not starting with {", badh, "MALFORMED", "safetensors.header")
+    # Header length with a high byte set: rejected before any shift or allocation.
+    huge: list[int] = data[0:len(data)]
+    huge[7] = 255
+    expect_parse_err("u64 header length", huge, "OVERFLOW", "safetensors.header_len")
+    big: list[int] = data[0:len(data)]
+    big[0] = 0
+    big[1] = 0
+    big[2] = 128
+    big[3] = 12
+    expect_parse_err("header length > 100 MiB", big, "OVERFLOW", "safetensors.header_len")
+
+
+def test_header_rules() -> None:
+    f4: list[int] = f32_le(1.0)
+    expect_parse_err("duplicate tensor name",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", f4),
+                     "MALFORMED", "json.duplicate_key")
+    expect_parse_err("duplicate field",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", f4),
+                     "MALFORMED", "json.duplicate_key")
+    expect_parse_err("unknown dtype I16",
+                     make_st("{\"a\":{\"dtype\":\"I16\",\"shape\":[2],\"data_offsets\":[0,4]}}", f4),
+                     "UNSUPPORTED", "dtype.unknown")
+    expect_parse_err("offsets do not match shape",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}", f4),
+                     "MALFORMED", "safetensors.offsets")
+    expect_parse_err("end before begin",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,0]}}", f4),
+                     "MALFORMED", "safetensors.offsets")
+    eight: list[int] = zeros(8)
+    expect_parse_err("overlap",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}", eight),
+                     "MALFORMED", "safetensors.overlap")
+    expect_parse_err("hole",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}", eight),
+                     "MALFORMED", "safetensors.hole")
+    six: list[int] = zeros(6)
+    expect_parse_err("misaligned f32",
+                     make_st("{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[2,6]}}", six),
+                     "MALFORMED", "safetensors.align")
+    expect_parse_err("unknown entry field",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"exec\":\"x\"}}", f4),
+                     "MALFORMED", "safetensors.field")
+    expect_parse_err("missing data_offsets",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1]}}", f4),
+                     "MALFORMED", "field.missing")
+    expect_parse_err("float in shape",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1.0],\"data_offsets\":[0,4]}}", f4),
+                     "MALFORMED", "json.number")
+    expect_parse_err("negative offset",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[-1,4]}}", f4),
+                     "MALFORMED", "int.range")
+    expect_parse_err("metadata value not a string",
+                     make_st("{\"__metadata__\":{\"k\":{\"cmd\":\"x\"}},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", f4),
+                     "MALFORMED", "safetensors.metadata")
+    expect_parse_err("garbage after JSON",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}  x", f4),
+                     "MALFORMED", "safetensors.header")
+    expect_parse_err("trailing comma",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1,],\"data_offsets\":[0,4]}}", f4),
+                     "MALFORMED", "json.syntax")
+    expect_parse_err("unterminated JSON",
+                     make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}", f4),
+                     "MALFORMED", "json.syntax")
+    # Nesting deeper than 32 inside __metadata__ is cut off at the first non-string value,
+    # so build the depth attack as an unknown open field of a manifest instead (see manifest tests).
+    padded: list[int] = make_st("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}      ", f4)
+    try:
+        ok: SafetensorsIndex = parse(padded, Limits())
+        check("space padding accepted", ok.count() == 1)
+    except TensorError as e:
+        check_err("space padding accepted", e, "", "")
+    utf: list[int] = make_st("{\"trọng_số\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", f4)
+    try:
+        u: SafetensorsIndex = parse(utf, Limits())
+        check("UTF-8 tensor name", u.names[0] == "trọng_số")
+    except TensorError as e2:
+        check_err("UTF-8 tensor name", e2, "", "")
+    badutf: list[int] = make_st("{\"ab\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", f4)
+    badutf[10] = 192
+    expect_parse_err("overlong UTF-8 in name", badutf, "MALFORMED", "json.utf8")
+
+
+def test_limits() -> None:
+    data: list[int] = fs.read_bytes(GOOD)
+    try:
+        parse(data, Limits(2))
+        no_error("max_tensors")
+    except TensorError as e:
+        check_err("max_tensors", e, "OVERFLOW", "safetensors.tensor_count")
+    try:
+        parse(data, Limits(16, 16))
+        no_error("max_tensor_bytes")
+    except TensorError as e2:
+        check_err("max_tensor_bytes", e2, "OVERFLOW", "tensor.byte_len")
+    try:
+        parse(data, Limits(16, 1024, 1))
+        no_error("max_rank")
+    except TensorError as e3:
+        check_err("max_rank", e3, "OVERFLOW", "list.len")
+    try:
+        parse(data, Limits(16, 1024, 8, 100))
+        no_error("max_header_bytes")
+    except TensorError as e4:
+        check_err("max_header_bytes", e4, "OVERFLOW", "safetensors.header_len")
+    # A shape whose byte size overflows 2^53 is rejected before any allocation.
+    try:
+        parse(make_st("{\"a\":{\"dtype\":\"F64\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,8]}}", zeros(8)),
+              Limits())
+        no_error("shape overflow")
+    except TensorError as e5:
+        check_err("shape overflow", e5, "OVERFLOW", "tensor.byte_len")
+    # Prefix-only indexing: the first 8+N bytes plus the real file length.
+    prefix: list[int] = data[0:248]
+    idx: SafetensorsIndex = parse_header(prefix, len(data), Limits())
+    check("prefix-only parse", idx.count() == 3 and idx.file_len == 292)
+    try:
+        load_tensor(prefix, idx, 0, "job.f04")
+        no_error("load from prefix")
+    except TensorError as e6:
+        check_err("load from prefix", e6, "INVALID_INPUT", "safetensors.index_mismatch")
+
+
+def test_dtype_gates() -> None:
+    data: list[int] = fs.read_bytes(F16)
+    idx: SafetensorsIndex = parse(data, Limits())
+    hpos: int = idx.find("h")
+    check("f16 file indexes (registrable)", idx.count() == 2 and idx.dtypes[hpos] == "f16")
+    t0: int = live_tensor_count()
+    b0: int = live_buffer_count()
+    try:
+        load_all(data, idx, "job.f04")
+        no_error("f16 load_all")
+    except TensorError as e:
+        check_err("f16 load_all", e, "UNSUPPORTED", "dtype.f16_unverified")
+        check("f16 category PLATFORM", e.category == "PLATFORM")
+    check("no tensor allocated on f16 reject", live_tensor_count() == t0 and live_buffer_count() == b0)
+    try:
+        load_tensor(data, idx, idx.find("h"), "job.f04")
+        no_error("f16 load_tensor")
+    except TensorError as e2:
+        check_err("f16 load_tensor", e2, "UNSUPPORTED", "dtype.f16_unverified")
+    w: TensorDesc = load_tensor(data, idx, idx.find("w"), "job.f04")
+    check("f32 tensor next to f16 loads", get_f(w, [0]) == 5.0)
+    w.close()
+    bf: list[int] = make_st("{\"b\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}", [128, 63, 0, 64])
+    bidx: SafetensorsIndex = parse(bf, Limits())
+    try:
+        load_all(bf, bidx, "job.f04")
+        no_error("bf16 load")
+    except TensorError as e3:
+        check_err("bf16 load", e3, "UNSUPPORTED", "dtype.bf16_unverified")
+    i32: list[int] = make_st("{\"i\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}}", [255, 255, 255, 255])
+    iidx: SafetensorsIndex = parse(i32, Limits())
+    try:
+        load_all(i32, iidx, "job.f04")
+        no_error("i32 without allow")
+    except TensorError as e4:
+        check_err("i32 without allow", e4, "CAPABILITY_UNVERIFIED", "dtype.active_unverified")
+    it: TensorDesc = load_tensor(i32, iidx, 0, "job.f04", True)
+    check("i32 -1 with allow_unverified", get_i(it, [0]) == -1)
+    it.close()
+    z: list[int] = make_st("{\"z\":{\"dtype\":\"F32\",\"shape\":[0,3],\"data_offsets\":[0,0]}}", [])
+    zidx: SafetensorsIndex = parse(z, Limits())
+    check("empty tensor indexes", zidx.count() == 1 and zidx.byte_len_of(0) == 0)
+    try:
+        load_all(z, zidx, "job.f04")
+        no_error("empty tensor load")
+    except TensorError as e5:
+        check_err("empty tensor load", e5, "UNSUPPORTED", "shape.zero_dim")
+
+
+# ------------------------------------------------------------------ manifest
+
+def manifest_text(path: str) -> str:
+    raw: list[int] = fs.read_bytes(path)
+    return bytes_to_str(raw)
+
+
+def expect_manifest_err(name: str, text: str, code: str, detail: str) -> None:
+    try:
+        parse_manifest_json(string_to_bytes(text))
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def test_manifest_good_and_verify() -> None:
+    mbytes: list[int] = fs.read_bytes(MAN_GOOD)
+    m: ModelManifest = parse_manifest_json(mbytes)
+    check("manifest model_id", m.model_id == "fixture.good")
+    check("manifest format", m.format == "safetensors")
+    check("manifest mutability", m.mutability == "immutable")
+    check("manifest files", len(m.files) == 2 and m.weights_file() == 0)
+    check("manifest storage dtypes", len(m.files[0].storage_dtypes) == 2)
+    check("manifest lineage", m.lineage_derivation == "original" and len(m.lineage_parent_keys) == 0)
+    check("manifest limits", m.limit_max_tensors == 16 and m.limit_max_tensor_bytes == 1024)
+    check("manifest approval", m.approval_status == "imported")
+    data: list[int] = fs.read_bytes(GOOD)
+    check("digest equals Get-FileHash", m.files[0].digest == sha256.sha256_hex(data))
+    check_loadable(m)
+    ts: list[TensorDesc] = verify_and_load(m, data, "job.f04")
+    check("verify_and_load 3 tensors", len(ts) == 3)
+    check("verified weight value", get_f(ts[1], [1, 1]) == 100.0)
+    for t in ts:
+        t.close()
+    # One flipped byte in the tensor data: the header still parses, the digest does not match.
+    bad: list[int] = data[0:len(data)]
+    bad[len(bad) - 1] = bad[len(bad) - 1] ^ 1
+    check("flipped byte still parses (digest is what catches it)", parse(bad, Limits()).count() == 3)
+    t0: int = live_tensor_count()
+    try:
+        verify_and_load(m, bad, "job.f04")
+        no_error("digest mismatch")
+    except TensorError as e:
+        check_err("digest mismatch", e, "DIGEST_FAILED", "weights")
+        check("digest category INTEGRITY", e.category == "INTEGRITY")
+    check("no tensors after digest failure", live_tensor_count() == t0)
+    cut: list[int] = data[0:len(data) - 4]
+    try:
+        verify_weights(m, cut)
+        no_error("truncated vs manifest")
+    except TensorError as e2:
+        check_err("truncated vs manifest", e2, "DIGEST_FAILED", "weights.byte_len")
+    # A file with a dtype the manifest does not declare.
+    fm: list[int] = fs.read_bytes(MAN_F16)
+    m16: ModelManifest = parse_manifest_json(fm)
+    try:
+        check_loadable(m16)
+        no_error("f16 manifest loadability")
+    except TensorError as e3:
+        check_err("f16 manifest loadability", e3, "UNSUPPORTED", "dtype.f16_unverified")
+    f16data: list[int] = fs.read_bytes(F16)
+    idx: SafetensorsIndex = verify_weights(m16, f16data)
+    check("f16 weights verify (registrable)", idx.count() == 2)
+    try:
+        verify_and_load(m16, f16data, "job.f04")
+        no_error("f16 verify_and_load")
+    except TensorError as e4:
+        check_err("f16 verify_and_load", e4, "UNSUPPORTED", "dtype.f16_unverified")
+    undeclared: str = manifest_text(MAN_F16).replace("[\"f16\",\"f32\"]", "[\"f32\"]")
+    m2: ModelManifest = parse_manifest_json(string_to_bytes(undeclared))
+    try:
+        verify_weights(m2, f16data)
+        no_error("undeclared storage dtype")
+    except TensorError as e5:
+        check_err("undeclared storage dtype", e5, "INVALID_INPUT", "manifest.storage_dtypes")
+
+
+def test_manifest_rules() -> None:
+    text: str = manifest_text(MAN_GOOD)
+    expect_manifest_err("format pickle", text.replace("\"format\": \"safetensors\",\n", "\"format\": \"pickle\",\n"),
+                        "UNSUPPORTED", "format.unknown")
+    expect_manifest_err("mutability", text.replace("\"immutable\"", "\"mutable\""), "MALFORMED", "enum.mutability")
+    expect_manifest_err("schema major 2", text.replace("tann.model.manifest/1", "tann.model.manifest/2"),
+                        "UNSUPPORTED", "schema.major")
+    expect_manifest_err("duplicate key", text.replace("\"family\": \"fixture\",", "\"family\": \"fixture\", \"family\": \"x\","),
+                        "MALFORMED", "json.duplicate_key")
+    expect_manifest_err("uppercase digest", text.replace("\"config_digest\": \"bbbb", "\"config_digest\": \"BBBB"),
+                        "MALFORMED", "digest.artifact_key.config_digest")
+    expect_manifest_err("compute f16", text.replace("\"compute_dtype\": \"f32\"", "\"compute_dtype\": \"f16\""),
+                        "UNSUPPORTED", "dtype.f16_unverified")
+    expect_manifest_err("quantization q4", text.replace("\"scheme\": \"none\"", "\"scheme\": \"q4_0\""),
+                        "UNSUPPORTED", "quantization.scheme")
+    expect_manifest_err("approval bogus", text.replace("\"imported\"", "\"self_approved\""),
+                        "MALFORMED", "enum.approval_status")
+    expect_manifest_err("derivation bogus", text.replace("\"original\"", "\"retrained\""),
+                        "MALFORMED", "enum.derivation")
+    expect_manifest_err("artifact_key unknown field", text.replace("\"format\": \"safetensors\", \"tokenizer_digest\"", "\"format\": \"safetensors\", \"url\": \"x\", \"tokenizer_digest\""),
+                        "MALFORMED", "field.unknown")
+    expect_manifest_err("artifact_key mismatch", text.replace("\"model_id\": \"fixture.good\", \"version\"", "\"model_id\": \"fixture.other\", \"version\""),
+                        "INVALID_INPUT", "manifest.artifact_key")
+    expect_manifest_err("bad id", text.replace("\"origin.local\"", "\"origin local\""), "MALFORMED", "id.origin_id")
+    expect_manifest_err("bad semver", text.replace("\"version\": \"0.1.0\",\n  \"family\"", "\"version\": \"0.1\",\n  \"family\""),
+                        "MALFORMED", "semver.version")
+    expect_manifest_err("missing mutability", text.replace("\"mutability\": \"immutable\",", ""),
+                        "MALFORMED", "enum.mutability")
+    expect_manifest_err("float in byte_len", text.replace("\"byte_len\": 10,", "\"byte_len\": 10.5,"),
+                        "MALFORMED", "json.number")
+    deep: str = ""
+    for i in range(40):
+        deep = deep + "["
+    for i in range(40):
+        deep = deep + "]"
+    expect_manifest_err("depth > 32 in unknown field", text.replace("\"never-run\"}", "\"never-run\", \"d\": " + deep + "}"),
+                        "MALFORMED", "json.depth")
+    expect_manifest_err("trailing bytes", text + "x", "MALFORMED", "json.trailing")
+    gg: ModelManifest = parse_manifest_json(string_to_bytes(text.replace("\"safetensors\"", "\"gguf_allowlisted\"")))
+    check("gguf manifest registers", gg.format == "gguf_allowlisted")
+    try:
+        check_loadable(gg)
+        no_error("gguf load")
+    except TensorError as e:
+        check_err("gguf load", e, "UNSUPPORTED", "format.gguf_not_implemented")
+
+
+def test_file_cap() -> None:
+    try:
+        read_file_bounded(GOOD, 100)
+        no_error("file cap")
+    except TensorError as e:
+        check_err("file cap", e, "OVERFLOW", "file.size")
+    try:
+        read_file_bounded("tests/fixtures/does_not_exist.safetensors", 100)
+        no_error("missing file")
+    except TensorError as e2:
+        check_err("missing file", e2, "INVALID_INPUT", "file.missing")
+    got: list[int] = read_file_bounded(GOOD, 4096)
+    check("bounded read", len(got) == 292)
+
+
+def main() -> None:
+    test_parse_good()
+    test_load_good()
+    test_corrupted_and_truncated()
+    test_header_rules()
+    test_limits()
+    test_dtype_gates()
+    test_manifest_good_and_verify()
+    test_manifest_rules()
+    test_file_cap()
+    print("modelio tests: passed", passed[0], "failed", failed[0])
+    if failed[0] > 0:
+        sys.exit(1)
+
+
+main()

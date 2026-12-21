@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Bounded, strict JSON pull reader over a byte list (list[int], one byte per element).
+
+Used for the safetensors header and for ModelManifest documents. It never
+builds a generic value tree: callers walk the document with obj_next/arr_next
+and read the typed values they expect, so no allocation depends on a size the
+document claims for itself. Rules (contract common.md section 1):
+- nesting depth is at most MAX_DEPTH (32);
+- strings must be valid UTF-8 and stay under a caller-given byte limit;
+- integers are plain decimal in [-(2^53-1), 2^53-1] (no fraction, exponent,
+  leading zeros or '+');
+- callers reject duplicate keys with seen_key();
+- `null` is accepted only by skip_value() inside unknown fields of open objects.
+Every rejection raises TensorError (the contract Error object)."""
+
+from tensor import TensorError
+
+MAX_DEPTH: int = 32
+MAX_SAFE_INT: int = 9007199254740991
+
+
+class Cursor:
+    """Read position inside data[start:end] plus the current nesting depth."""
+
+    pos: int
+    end: int
+    depth: int
+
+    def __init__(self, start: int, end: int) -> None:
+        self.pos = start
+        self.end = end
+        self.depth = 0
+
+
+def _bad(detail: str, msg: str) -> None:
+    raise TensorError("MALFORMED", detail, msg)
+
+
+def skip_ws(data: list[int], c: Cursor) -> None:
+    """Advance over JSON white space (space, tab, LF, CR)."""
+    while c.pos < c.end:
+        b: int = data[c.pos]
+        if b == 32 or b == 9 or b == 10 or b == 13:
+            c.pos += 1
+        else:
+            return
+
+
+def peek(data: list[int], c: Cursor) -> int:
+    """Skip white space and return the next byte, or -1 at the end."""
+    skip_ws(data, c)
+    if c.pos >= c.end:
+        return -1
+    return data[c.pos]
+
+
+def expect(data: list[int], c: Cursor, byte: int) -> None:
+    """Skip white space and consume one required byte."""
+    if peek(data, c) != byte:
+        _bad("json.syntax", "unexpected byte in JSON")
+    c.pos += 1
+
+
+def _enter(c: Cursor) -> None:
+    c.depth += 1
+    if c.depth > MAX_DEPTH:
+        raise TensorError("MALFORMED", "json.depth", "JSON nesting deeper than 32")
+
+
+def obj_begin(data: list[int], c: Cursor) -> None:
+    """Consume '{' and enter one nesting level."""
+    expect(data, c, 123)
+    _enter(c)
+
+
+def arr_begin(data: list[int], c: Cursor) -> None:
+    """Consume '[' and enter one nesting level."""
+    expect(data, c, 91)
+    _enter(c)
+
+
+def obj_next(data: list[int], c: Cursor, first: bool) -> bool:
+    """Return True if another member follows (positioned at its key), False after '}'."""
+    b: int = peek(data, c)
+    if b == 125:
+        c.pos += 1
+        c.depth -= 1
+        return False
+    if not first:
+        expect(data, c, 44)
+        if peek(data, c) != 34:
+            _bad("json.syntax", "expected a key after ','")
+    elif b != 34:
+        _bad("json.syntax", "expected a key or '}'")
+    return True
+
+
+def arr_next(data: list[int], c: Cursor, first: bool) -> bool:
+    """Return True if another element follows, False after ']'."""
+    b: int = peek(data, c)
+    if b == 93:
+        c.pos += 1
+        c.depth -= 1
+        return False
+    if not first:
+        expect(data, c, 44)
+        if peek(data, c) == 93:
+            _bad("json.syntax", "trailing ',' in array")
+    elif b == -1:
+        _bad("json.syntax", "unterminated array")
+    return True
+
+
+def _hex4(data: list[int], c: Cursor) -> int:
+    if c.pos + 4 > c.end:
+        _bad("json.string", "truncated \\u escape")
+    v: int = 0
+    for i in range(4):
+        b: int = data[c.pos + i]
+        d: int = -1
+        if b >= 48 and b <= 57:
+            d = b - 48
+        elif b >= 97 and b <= 102:
+            d = b - 87
+        elif b >= 65 and b <= 70:
+            d = b - 55
+        if d < 0:
+            _bad("json.string", "bad hex digit in \\u escape")
+        v = v * 16 + d
+    c.pos += 4
+    return v
+
+
+def _utf8_char(data: list[int], c: Cursor) -> int:
+    # Decode one UTF-8 sequence starting at c.pos (first byte >= 0x80).
+    b0: int = data[c.pos]
+    need: int = 0
+    cp: int = 0
+    lo: int = 0
+    if b0 >= 194 and b0 <= 223:
+        need = 1
+        cp = b0 & 31
+        lo = 128
+    elif b0 >= 224 and b0 <= 239:
+        need = 2
+        cp = b0 & 15
+        lo = 2048
+    elif b0 >= 240 and b0 <= 244:
+        need = 3
+        cp = b0 & 7
+        lo = 65536
+    else:
+        _bad("json.utf8", "invalid UTF-8 lead byte")
+    if c.pos + need >= c.end:
+        _bad("json.utf8", "truncated UTF-8 sequence")
+    for i in range(need):
+        b: int = data[c.pos + 1 + i]
+        if b < 128 or b > 191:
+            _bad("json.utf8", "invalid UTF-8 continuation byte")
+        cp = cp * 64 + (b & 63)
+    if cp < lo or cp > 1114111 or (cp >= 55296 and cp <= 57343):
+        _bad("json.utf8", "overlong, surrogate or out-of-range UTF-8")
+    c.pos += need + 1
+    return cp
+
+
+def read_string(data: list[int], c: Cursor, max_bytes: int) -> str:
+    """Read a JSON string. Its raw byte length (inside the quotes) must be <= max_bytes."""
+    expect(data, c, 34)
+    start: int = c.pos
+    out: str = ""
+    while True:
+        if c.pos >= c.end:
+            _bad("json.string", "unterminated string")
+        if c.pos - start > max_bytes:
+            raise TensorError("OVERFLOW", "str.len", "string longer than its byte limit")
+        b: int = data[c.pos]
+        if b == 34:
+            c.pos += 1
+            return out
+        if b < 32:
+            _bad("json.string", "control character in string")
+        if b == 92:
+            if c.pos + 1 >= c.end:
+                _bad("json.string", "truncated escape")
+            e: int = data[c.pos + 1]
+            c.pos += 2
+            if e == 34:
+                out = out + "\""
+            elif e == 92:
+                out = out + "\\"
+            elif e == 47:
+                out = out + "/"
+            elif e == 98:
+                out = out + chr(8)
+            elif e == 102:
+                out = out + chr(12)
+            elif e == 110:
+                out = out + "\n"
+            elif e == 114:
+                out = out + "\r"
+            elif e == 116:
+                out = out + "\t"
+            elif e == 117:
+                cp: int = _hex4(data, c)
+                if cp >= 55296 and cp <= 56319:
+                    if c.pos + 6 > c.end or data[c.pos] != 92 or data[c.pos + 1] != 117:
+                        _bad("json.string", "unpaired surrogate escape")
+                    c.pos += 2
+                    lo: int = _hex4(data, c)
+                    if lo < 56320 or lo > 57343:
+                        _bad("json.string", "unpaired surrogate escape")
+                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                elif cp >= 56320 and cp <= 57343:
+                    _bad("json.string", "unpaired surrogate escape")
+                out = out + chr(cp)
+            else:
+                _bad("json.string", "unknown escape")
+        elif b < 128:
+            out = out + chr(b)
+            c.pos += 1
+        else:
+            out = out + chr(_utf8_char(data, c))
+    return out
+
+
+def read_int(data: list[int], c: Cursor) -> int:
+    """Read a JSON integer in [-(2^53-1), 2^53-1]."""
+    neg: bool = False
+    if peek(data, c) == 45:
+        neg = True
+        c.pos += 1
+    if c.pos >= c.end:
+        _bad("json.number", "missing digits")
+    first: int = data[c.pos]
+    if first < 48 or first > 57:
+        _bad("json.number", "expected an integer")
+    if first == 48 and c.pos + 1 < c.end and data[c.pos + 1] >= 48 and data[c.pos + 1] <= 57:
+        _bad("json.number", "leading zero")
+    v: int = 0
+    while c.pos < c.end and data[c.pos] >= 48 and data[c.pos] <= 57:
+        d: int = data[c.pos] - 48
+        if v > (MAX_SAFE_INT - d) // 10:
+            raise TensorError("MALFORMED", "int.range", "integer outside +-(2^53-1)")
+        v = v * 10 + d
+        c.pos += 1
+    if c.pos < c.end:
+        t: int = data[c.pos]
+        if t == 46 or t == 101 or t == 69:
+            _bad("json.number", "fraction or exponent where an integer is required")
+    if neg:
+        if v == 0:
+            _bad("json.number", "-0 is not allowed")
+        return 0 - v
+    return v
+
+
+def read_uint(data: list[int], c: Cursor) -> int:
+    """Read a non-negative JSON integer (counts, sizes, offsets)."""
+    v: int = read_int(data, c)
+    if v < 0:
+        raise TensorError("MALFORMED", "int.range", "value must be >= 0")
+    return v
+
+
+def read_bool(data: list[int], c: Cursor) -> bool:
+    """Read `true` or `false`."""
+    b: int = peek(data, c)
+    if b == 116 and _lit(data, c, "true"):
+        return True
+    if b == 102 and _lit(data, c, "false"):
+        return False
+    _bad("json.syntax", "expected a boolean")
+    return False
+
+
+def _lit(data: list[int], c: Cursor, word: str) -> bool:
+    n: int = len(word)
+    if c.pos + n > c.end:
+        return False
+    for i in range(n):
+        if data[c.pos + i] != ord(word[i]):
+            return False
+    c.pos += n
+    return True
+
+
+def skip_value(data: list[int], c: Cursor) -> None:
+    """Skip one JSON value of any type (used for unknown fields of open objects).
+
+    The skipped value is syntax-checked and depth-bounded but never interpreted."""
+    b: int = peek(data, c)
+    if b == 34:
+        read_string(data, c, c.end)
+    elif b == 123:
+        obj_begin(data, c)
+        first: bool = True
+        while obj_next(data, c, first):
+            first = False
+            read_string(data, c, c.end)
+            expect(data, c, 58)
+            skip_value(data, c)
+    elif b == 91:
+        arr_begin(data, c)
+        afirst: bool = True
+        while arr_next(data, c, afirst):
+            afirst = False
+            skip_value(data, c)
+    elif b == 116 or b == 102:
+        read_bool(data, c)
+    elif b == 110:
+        if not _lit(data, c, "null"):
+            _bad("json.syntax", "bad literal")
+    elif b == 45 or (b >= 48 and b <= 57):
+        _skip_number(data, c)
+    else:
+        _bad("json.syntax", "expected a JSON value")
+
+
+def _skip_number(data: list[int], c: Cursor) -> None:
+    if data[c.pos] == 45:
+        c.pos += 1
+    digits: int = 0
+    while c.pos < c.end and data[c.pos] >= 48 and data[c.pos] <= 57:
+        c.pos += 1
+        digits += 1
+    if digits == 0:
+        _bad("json.number", "missing digits")
+    if c.pos < c.end and data[c.pos] == 46:
+        c.pos += 1
+        frac: int = 0
+        while c.pos < c.end and data[c.pos] >= 48 and data[c.pos] <= 57:
+            c.pos += 1
+            frac += 1
+        if frac == 0:
+            _bad("json.number", "missing fraction digits")
+    if c.pos < c.end and (data[c.pos] == 101 or data[c.pos] == 69):
+        c.pos += 1
+        if c.pos < c.end and (data[c.pos] == 43 or data[c.pos] == 45):
+            c.pos += 1
+        ed: int = 0
+        while c.pos < c.end and data[c.pos] >= 48 and data[c.pos] <= 57:
+            c.pos += 1
+            ed += 1
+        if ed == 0:
+            _bad("json.number", "missing exponent digits")
+
+
+def seen_key(keys: list[str], key: str) -> None:
+    """Record key in keys, raising MALFORMED/json.duplicate_key if it is already there."""
+    for k in keys:
+        if k == key:
+            raise TensorError("MALFORMED", "json.duplicate_key", "duplicate key in JSON object")
+    keys.append(key)
+
+
+def read_str_list(data: list[int], c: Cursor, max_items: int, max_bytes: int) -> list[str]:
+    """Read an array of strings with at most max_items elements."""
+    out: list[str] = []
+    arr_begin(data, c)
+    first: bool = True
+    while arr_next(data, c, first):
+        first = False
+        if len(out) >= max_items:
+            raise TensorError("OVERFLOW", "list.len", "array has too many elements")
+        out.append(read_string(data, c, max_bytes))
+    return out
+
+
+def read_uint_list(data: list[int], c: Cursor, max_items: int) -> list[int]:
+    """Read an array of non-negative integers with at most max_items elements."""
+    out: list[int] = []
+    arr_begin(data, c)
+    first: bool = True
+    while arr_next(data, c, first):
+        first = False
+        if len(out) >= max_items:
+            raise TensorError("OVERFLOW", "list.len", "array has too many elements")
+        out.append(read_uint(data, c))
+    return out
+
+
+def read_uint_list_into(data: list[int], c: Cursor, max_items: int, out: list[int]) -> None:
+    """read_uint_list appending into a caller-owned list (seen_key rejects a second fill)."""
+    arr_begin(data, c)
+    first: bool = True
+    while arr_next(data, c, first):
+        first = False
+        if len(out) >= max_items:
+            raise TensorError("OVERFLOW", "list.len", "array has too many elements")
+        out.append(read_uint(data, c))
+
+
+def string_to_bytes(text: str) -> list[int]:
+    """Encode a str as UTF-8 bytes (tests and manifest documents built in code)."""
+    out: list[int] = []
+    for ch in text:
+        cp: int = ord(ch)
+        if cp < 128:
+            out.append(cp)
+        elif cp < 2048:
+            out.append(192 | (cp >> 6))
+            out.append(128 | (cp & 63))
+        elif cp < 65536:
+            out.append(224 | (cp >> 12))
+            out.append(128 | ((cp >> 6) & 63))
+            out.append(128 | (cp & 63))
+        else:
+            out.append(240 | (cp >> 18))
+            out.append(128 | ((cp >> 12) & 63))
+            out.append(128 | ((cp >> 6) & 63))
+            out.append(128 | (cp & 63))
+    return out

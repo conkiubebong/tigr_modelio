@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""tigr_modelio: read-only, bounded model file support for TANN contract v1.
+
+- safetensors: header parser (bounded, strict) and loader into tigr_tensor TensorDesc.
+- ModelManifest: wire.md section 5 types, JSON decoder, validation, loadability rule.
+- verify_weights: byte length + SHA-256 against the manifest before parsing.
+GGUF (`gguf_allowlisted`) is accepted as a manifest format but NOT implemented:
+loading raises UNSUPPORTED/format.gguf_not_implemented."""
+
+from .safetensors import Limits, SafetensorsIndex, map_dtype, read_header_len, parse_header, parse
+from .safetensors import check_loadable_dtype, load_tensor, load_all
+from .manifest import SCHEMA, ArtifactKey, ArtifactFile, ModelManifest, validate_manifest
+from .manifest import parse_manifest_json, check_loadable, verify_weights, check_digest
+from .fileio import read_file_bounded, verify_and_load
