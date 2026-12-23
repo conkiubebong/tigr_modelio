@@ -5,7 +5,7 @@
   "imports": [
     "tigr_modelio"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.1.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_modelio/releases/download/v0.1.0/tigr_modelio-v0.1.0.zip",
@@ -17,6 +17,17 @@
       },
       "toolchain": "DaoMai 0.2.36",
       "baseline_commit": "6554931c06187a56e71bb43cec0e45cbe18099e7"
+    },
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigr_modelio/releases/download/v0.1.1/tigr_modelio-v0.1.1.zip",
+      "sha256": "610e0d9c6572bb0e66f02f7ebdc3d7a214252cf5760edf46c48b5547db750260",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_tensor": "v0.1.1",
+        "tigr_sha256": "v0.4.0"
+      },
+      "toolchain": "DaoMai 0.2.38",
+      "baseline_commit": "0b51b2b6c0520ceae63a8218612d914d599b0b46"
     }
   },
   "verified_targets": [
